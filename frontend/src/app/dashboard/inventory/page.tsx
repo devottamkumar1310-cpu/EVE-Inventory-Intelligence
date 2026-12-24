@@ -37,6 +37,8 @@ import { toast } from "sonner";
 import Link from "next/link";
 import { AddProductModal } from "@/components/inventory/AddProductModal";
 import { ReorderCenter } from "@/components/inventory/ReorderCenter";
+import { PurchasePlanner } from "@/components/inventory/PurchasePlanner";
+import { RecoveryPlanner } from "@/components/inventory/RecoveryPlanner";
 import { AIDisclaimer } from "@/components/ui/AIDisclaimer";
 import {
   DemoImportGuardDialog,
@@ -1033,6 +1035,7 @@ export default function InventoryDashboardPage() {
         {/* Tab: Reorder Center */}
         {activeTab === "reorder_center" && (
           <div className="p-4">
+            <PurchasePlanner key={activeWorkspace} token={sessionToken} />
             <ReorderCenter
               lowStockItems={lowStockProductsAll}
               confidenceBySku={confidenceBySku}
@@ -1224,6 +1227,7 @@ export default function InventoryDashboardPage() {
         {/* Tab: Dead Stock */}
         {activeTab === "dead" && (
           <div className="overflow-x-auto scrollbar-thin">
+            <RecoveryPlanner key={activeWorkspace} token={sessionToken} />
             <table className="w-full text-sm">
               <thead className="bg-red-50 dark:bg-red-950/30 border-b border-red-100 dark:border-red-900/40 text-red-800 dark:text-red-400 text-xs font-semibold uppercase tracking-wider">
                 <tr>
