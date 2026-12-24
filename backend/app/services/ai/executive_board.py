@@ -895,7 +895,7 @@ class ExecutiveBoard:
                     business_object="Task Roster"
                 ))
 
-            expected_impact = "Optimize capital efficiency to lift monthly net margins by up to 5%."
+            expected_impact = "Review capital efficiency; expected margin improvement is not yet quantified."
             findings_by_agent = {"COO Agent": [f"Profit Margin: {margin:.1f}%", f"Overstock capital lockup: ${total_capital_locked:,.2f}"]}
             recommendations_by_agent = {"COO Agent": [p.description for p in priorities]}
             confidence_scores = {"Overall": 0.94}
@@ -1052,8 +1052,10 @@ class ExecutiveBoard:
             max_margin = 0.0
             for p in all_prods:
                 price = p.selling_price or 0.0
-                cost = p.unit_cost or 0.0
-                margin = (price - cost) / price if price > 0.0 else 0.0
+                cost = p.unit_cost
+                if cost is None or cost <= 0 or price <= 0:
+                    continue
+                margin = (price - cost) / price
                 if margin > max_margin:
                     max_margin = margin
                     high_margin_prod = p
@@ -1068,12 +1070,10 @@ class ExecutiveBoard:
             active_projects = db.query(Project).filter(Project.organization_id == org_id, Project.status == "active").count()
             
             summary = (
-                f"Decision:\n"
-                f"Promote high-margin product '{high_margin_prod.name if high_margin_prod else 'Vintage Blue Denim'}' immediately.\n\n"
-                f"Reason:\n"
-                f"It yields the highest gross margin of {max_margin*100:.1f}% to boost immediate cash flow.\n\n"
-                f"Impact:\n"
-                f"Sequence growth initiatives to capture up to 15% margin improvements."
+                "Decision:\n" +
+                (f"Review promotion of {high_margin_prod.name} (estimated unit margin {max_margin*100:.1f}%)."
+                 if high_margin_prod else "No product with a positive, known margin was identified.")
+                + "\n\nImpact: Validate demand and costs before committing to a promotion. The uplift is not quantified."
             )
             
             priorities = []
@@ -1161,7 +1161,7 @@ class ExecutiveBoard:
                     business_object="Client Roster"
                 ))
 
-            expected_impact = "Sequence growth initiatives to capture up to 15% margin improvements and stabilize recurring pipelines."
+            expected_impact = "Validate proposed growth initiatives against actual demand and operating costs."
             findings_by_agent = {"Growth Agent": [f"Products analyzed: {len(all_prods)}", f"Task completion rate: {task_rate:.1f}%"]}
             recommendations_by_agent = {"Growth Agent": [p.description for p in priorities]}
             confidence_scores = {"Overall": 0.90}
@@ -1267,8 +1267,9 @@ class ExecutiveBoard:
         fallback_res.agent_contributors = ["coo"]
         fallback_res.governance_decisions = {
             "data_sufficiency": data_state,
-            "hallucination_free": True,
-            "hallucination_violations": [],
+            "deterministic_heuristics": True,
+            "hallucination_free": False,
+            "hallucination_violations": ["Heuristic recommendations are not independently validated forecasts."],
             "confidence_level": confidence_scores["Overall"],
             "confidence_category": fallback_res.confidence_category,
             "risk_level": fallback_res.risk_classification,
