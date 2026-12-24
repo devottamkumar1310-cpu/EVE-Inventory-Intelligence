@@ -301,6 +301,10 @@ def upload_master_csv(
                     },
                 )
 
+            validation_errors = _get_importer().validate_master_rows(precheck)
+            if validation_errors:
+                return JSONResponse(status_code=400, content={"status": "error", "errors": validation_errors, "message": "Invalid CSV; existing demo data was not changed."})
+
             # Same org-scoped cleanup the seeder runs before provisioning a demo.
             clean_org_data(db, org_id)
 
