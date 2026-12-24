@@ -9,6 +9,7 @@
 # ==============================================================================
 
 import math
+from app.fashion.inventory_math import replenishment
 import logging
 from typing import Dict, Any
 
@@ -25,18 +26,13 @@ def calculate_replenishment_metrics(
     """
     Computes Safety Stock, Reorder Point, and stockout risk metrics.
     """
-    # 1. Safety Stock = Z * std_dev * sqrt(lead_time)
-    # If std_dev is missing or 0, default to 50% of lead time demand as a fallback buffer
-    lead_time_demand = avg_daily_sales * lead_time_days
-    
-    if sales_std_dev <= 0:
-        safety_stock = math.ceil(lead_time_demand * 0.5)
-    else:
-        safety_stock = math.ceil(service_level_factor * sales_std_dev * math.sqrt(lead_time_days))
-        
-    # 2. Reorder Point = Lead Time Demand + Safety Stock
-    reorder_point = math.ceil(lead_time_demand + safety_stock)
-    
+    avg_daily_sales = max(0.0, avg_daily_sales)
+    lead_time_days = max(0, lead_time_days)
+    safety_stock, reorder_point, recommended_reorder_qty = replenishment(
+        avg_daily_sales, sales_std_dev, lead_time_days, stock_on_hand,
+        service_level_factor=service_level_factor,
+    )
+
     # 3. Days until stockout
     days_until_stockout = 999.0
     if avg_daily_sales > 0:
@@ -61,12 +57,6 @@ def calculate_replenishment_metrics(
             risk_score = 50.0 * (2.0 - ratio)
             
     risk_score = max(0.0, min(100.0, round(risk_score, 1)))
-
-    # 5. Recommended Reorder Qty (Economic Order Quantity simplified)
-    # Default to 30 days of supply or Supplier minimums
-    recommended_reorder_qty = math.ceil(avg_daily_sales * 30)
-    if recommended_reorder_qty < 10:
-        recommended_reorder_qty = 50 # Default MOQ fallback
 
     return {
         "safety_stock": int(safety_stock),
