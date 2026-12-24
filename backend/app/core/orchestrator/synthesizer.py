@@ -31,6 +31,7 @@ class RecommendationSynthesizer:
         safety_stock = 0.0
         reorder_point = 0.0
         if opt and opt.success:
+            forecast_val = opt.data.get("adjusted_forecast", forecast_val)
             reorder_qty = opt.data.get("reorder_quantity", 0.0)
             safety_stock = opt.data.get("safety_stock", 0.0)
             reorder_point = opt.data.get("reorder_point", 0.0)
@@ -157,7 +158,12 @@ class RecommendationSynthesizer:
         reasoning.append(f"Projected daily sales rate: {forecast_val:.2f} units (model: '{selected_model}').")
         reasoning.append(f"Safety stock buffer calculated at {int(safety_stock)} units.")
         reasoning.append(f"Reorder point trigger set at {int(reorder_point)} units.")
-        reasoning.append(f"ABC Classification: {abc_class} (Monetary Locked: ${working_capital_locked:,.2f}).")
+        reasoning.append(f"ABC Classification: {abc_class}.")
+        unavailable = financial.data.get("unavailable_metrics", []) if financial and financial.success else []
+        if unavailable:
+            reasoning.append("Financial amounts unavailable (excluded from totals): " + ", ".join(unavailable))
+        else:
+            reasoning.append(f"Inventory capital locked: {working_capital_locked:,.2f}.")
         
         if anomalies:
             reasoning.append(f"Anomalies detected ({anomaly_severity} severity): {', '.join([a['type'] for a in anomalies])}.")
@@ -177,7 +183,7 @@ class RecommendationSynthesizer:
         if reorder_qty > 0:
             rec_text = f"Reorder {int(reorder_qty)} units."
         else:
-            rec_text = "Stock is optimal. No action needed."
+            rec_text = "No demand-based purchase recommended; review data and configured thresholds."
 
         return {
             "recommendation": rec_text,
