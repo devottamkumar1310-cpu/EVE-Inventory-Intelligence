@@ -14,6 +14,7 @@ import logging
 import re
 from typing import List, Dict, Any
 from datetime import datetime
+from app.services.shopify.sync_rules import utc_order_date
 
 logger = logging.getLogger("eve.services.shopify_mapper")
 
@@ -121,7 +122,7 @@ class ShopifyProductMapper:
         eve_products = []
 
         for variant in variants:
-            sku = variant.get("sku", "").strip()
+            sku = str(variant.get("sku") or "").strip()
             if not sku:
                 sku = f"{shopify_product_id}-{variant.get('id', '')}"
 
@@ -176,7 +177,8 @@ class ShopifyOrderMapper:
     def map_order(
         cls,
         shopify_order: Dict[str, Any],
-        sku_to_product_id: Dict[str, str]
+        sku_to_product_id: Dict[str, str],
+        variant_to_product_id: Dict[str, str] = None,
     ) -> List[Dict[str, Any]]:
         """
         Maps a Shopify order to a list of EVE SalesRecord dicts.
@@ -186,22 +188,23 @@ class ShopifyOrderMapper:
             sku_to_product_id: Mapping from SKU -> EVE product.id
         """
         records = []
-        order_date = shopify_order.get("created_at", "")
-        if order_date:
-            try:
-                order_date = datetime.fromisoformat(order_date.replace("Z", "+00:00")).date()
-            except (ValueError, AttributeError):
-                order_date = datetime.utcnow().date()
-        else:
-            order_date = datetime.utcnow().date()
+        order_date = utc_order_date(shopify_order.get("created_at"))
+        if order_date is None:
+            return records
 
-        financial_status = shopify_order.get("financial_status", "paid")
-        if financial_status in ["refunded", "voided"]:
-            return []  # Skip fully refunded/voided orders
+        financial_status = shopify_order.get("financial_status")
+        cancelled = bool(shopify_order.get("cancelled_at")) or financial_status in ("refunded", "voided")
 
-        for item in shopify_order.get("line_items", []):
-            sku = item.get("sku", "").strip()
-            if not sku or sku not in sku_to_product_id:
+        for item in shopify_order.get("line_items") or []:
+            sku = str(item.get("sku") or "").strip()
+            variant_id = str(item.get("variant_id") or "")
+            if variant_to_product_id is not None and variant_id:
+                # A known external ID is definitive, even when the SKU is
+                # blank, duplicated, or has since changed.
+                product_id = variant_to_product_id.get(variant_id)
+            else:
+                product_id = sku_to_product_id.get(sku)
+            if product_id is None:
                 continue
 
             quantity = int(_safe_float(item.get("quantity"), 0.0))
@@ -212,17 +215,15 @@ class ShopifyOrderMapper:
                 continue
             # Handle partial refunds
             refund_qty = 0
-            for refund in shopify_order.get("refunds", []):
-                for refund_item in refund.get("refund_line_items", []):
-                    if refund_item.get("line_item_id") == item.get("id"):
-                        refund_qty += int(_safe_float(refund_item.get("quantity"), 0.0))
+            for refund in shopify_order.get("refunds") or []:
+                for refund_item in refund.get("refund_line_items") or []:
+                    if item.get("id") is not None and str(refund_item.get("line_item_id")) == str(item.get("id")):
+                        refund_qty += max(0, int(_safe_float(refund_item.get("quantity"), 0.0)))
 
-            net_quantity = max(0, quantity - refund_qty)
-            if net_quantity <= 0:
-                continue
+            net_quantity = 0 if cancelled else max(0, quantity - refund_qty)
 
             records.append({
-                "product_id": sku_to_product_id[sku],
+                "product_id": product_id,
                 "date": order_date,
                 "quantity": net_quantity,
                 "unit_price": unit_price,

@@ -23,6 +23,7 @@ from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy.orm import Session
+from sqlalchemy import text
 
 from app.config import settings
 from app.core.crypto import decrypt
@@ -39,6 +40,7 @@ from app.services.shopify.client import (
     ShopifyAPIError,
     ShopifyAuthError,
 )
+from app.services.shopify.sync_rules import unique_variant_sku, inventory_totals
 from app.services.shopify_mapper import (
     ShopifyOrderMapper,
     ShopifyProductMapper,
@@ -59,12 +61,25 @@ def build_client(connection: ShopifyConnection) -> ShopifyAdminClient:
 class ShopifySyncService:
     """Idempotent synchronisation of Shopify data into EVE."""
 
+    @staticmethod
+    def lock_workspace(db, org_id):
+        # Acquired only while writing; no await or network call under lock.
+        if db.get_bind().dialect.name == "postgresql":
+            db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                       {"key": f"eve-shopify:{org_id}"})
+
     # ------------------------------------------------------------------ job state
 
     @staticmethod
     def start_job(
         db: Session, connection: ShopifyConnection, job_type: str
-    ) -> ShopifySyncJob:
+    ) -> Optional[ShopifySyncJob]:
+        connection = db.query(ShopifyConnection).filter(
+            ShopifyConnection.id == connection.id
+        ).with_for_update().populate_existing().one()
+        if connection.status != "connected" or connection.sync_status == "running":
+            db.rollback()
+            return None
         job = ShopifySyncJob(
             organization_id=connection.organization_id,
             connection_id=connection.id,
@@ -123,12 +138,14 @@ class ShopifySyncService:
         Returns (products_seen, variants_upserted).
         """
         org_id = connection.organization_id
+        cls.lock_workspace(db, org_id)
 
+        all_mappings = db.query(ShopifyProductMapping).filter(
+            ShopifyProductMapping.organization_id == org_id
+        ).all()
         existing_mappings = {
-            mapping.shopify_variant_id: mapping
-            for mapping in db.query(ShopifyProductMapping)
-            .filter(ShopifyProductMapping.organization_id == org_id)
-            .all()
+            mapping.shopify_variant_id: mapping for mapping in all_mappings
+            if mapping.connection_id == connection.id
         }
         # Fallback index for stores connected after a CSV upload: if a SKU already
         # exists in EVE, adopt that Product instead of creating a duplicate of it.
@@ -139,21 +156,30 @@ class ShopifySyncService:
             .all()
         }
 
-        # Plan SKU-limit enforcement. Computed BEFORE any row is written, so a
-        # batch that would cross the limit is rejected atomically rather than
-        # partially applied — a webhook that adds exactly one new product must
-        # not create it and then fail, leaving a half-synced catalogue.
-        incoming_new_skus = set()
+        # Existing mappings own their canonical products. Only a genuinely
+        # unclaimed CSV product can be adopted, and only once.
+        claimed_ids = {mapping.product_id for mapping in all_mappings}
+        owners = {}
+        for variant_id, mapping in sorted(existing_mappings.items()):
+            owners.setdefault(mapping.product_id, variant_id)
+        available_csv = {sku for sku, product in products_by_sku.items() if product.id not in claimed_ids}
+        planned_ids = set()
+        new_count = 0
         for shopify_product in shopify_products:
             for mapped in ShopifyProductMapper.map_product(shopify_product):
                 variant_id = mapped.get("shopify_variant_id")
-                if variant_id and variant_id in existing_mappings:
+                if not variant_id or variant_id in planned_ids:
                     continue
-                if mapped["sku"] in products_by_sku:
+                planned_ids.add(variant_id)
+                existing = existing_mappings.get(variant_id)
+                if existing and owners.get(existing.product_id) == variant_id:
                     continue
-                incoming_new_skus.add(mapped["sku"])
-        if incoming_new_skus:
-            enforce_sku_limit(db, org_id, len(products_by_sku) + len(incoming_new_skus))
+                if mapped["sku"] in available_csv:
+                    available_csv.remove(mapped["sku"])
+                else:
+                    new_count += 1
+        if new_count:
+            enforce_sku_limit(db, org_id, len(products_by_sku) + new_count)
 
         variants_upserted = 0
 
@@ -172,7 +198,7 @@ class ShopifySyncService:
                 mapping = existing_mappings.get(variant_id)
                 product = None
 
-                if mapping:
+                if mapping and owners.get(mapping.product_id) == variant_id:
                     product = (
                         db.query(Product)
                         .filter(
@@ -183,13 +209,15 @@ class ShopifySyncService:
                     )
 
                 if product is None:
-                    product = products_by_sku.get(mapped["sku"])
+                    candidate = products_by_sku.get(mapped["sku"])
+                    if candidate is not None and candidate.id not in claimed_ids:
+                        product = candidate
 
                 if product is None:
                     product = Product(
                         id=uuid.uuid4(),
                         organization_id=org_id,
-                        sku=mapped["sku"],
+                        sku=unique_variant_sku(mapped["sku"], variant_id, products_by_sku),
                         name=mapped["name"],
                         category=mapped["category"] or "General",
                         # Shopify does not expose COGS through the Admin API, so
@@ -200,13 +228,16 @@ class ShopifySyncService:
                     )
                     db.add(product)
                     db.flush()
-                    products_by_sku[mapped["sku"]] = product
+                    products_by_sku[product.sku] = product
                 else:
                     product.name = mapped["name"]
                     product.category = mapped["category"] or product.category
                     product.selling_price = mapped["selling_price"]
-                    product.sku = mapped["sku"]
+                    # Keep the canonical SKU stable for trace/status references.
+                    # External order attribution uses variant identity.
 
+                claimed_ids.add(product.id)
+                owners[product.id] = variant_id
                 product.parent_product_id = mapped.get("parent_product_id")
                 if mapped.get("size"):
                     product.size = mapped["size"]
@@ -218,7 +249,7 @@ class ShopifySyncService:
                 if mapping:
                     mapping.product_id = product.id
                     mapping.shopify_product_id = mapped["shopify_product_id"]
-                    mapping.sku = mapped["sku"]
+                    mapping.sku = product.sku
                     mapping.connection_id = connection.id
                     if inventory_item_id is not None:
                         mapping.shopify_inventory_item_id = str(inventory_item_id)
@@ -232,7 +263,7 @@ class ShopifySyncService:
                         shopify_inventory_item_id=(
                             str(inventory_item_id) if inventory_item_id is not None else None
                         ),
-                        sku=mapped["sku"],
+                        sku=product.sku,
                     )
                     db.add(mapping)
                     existing_mappings[variant_id] = mapping
@@ -260,11 +291,13 @@ class ShopifySyncService:
         stockout and reorder logic already assumes.
         """
         org_id = connection.organization_id
+        cls.lock_workspace(db, org_id)
 
         mappings = (
             db.query(ShopifyProductMapping)
             .filter(
                 ShopifyProductMapping.organization_id == org_id,
+                ShopifyProductMapping.connection_id == connection.id,
                 ShopifyProductMapping.shopify_inventory_item_id.isnot(None),
             )
             .all()
@@ -273,18 +306,7 @@ class ShopifySyncService:
             mapping.shopify_inventory_item_id: mapping.product_id for mapping in mappings
         }
 
-        totals: Dict[uuid.UUID, int] = defaultdict(int)
-        for level in levels:
-            inventory_item_id = str(level.get("inventory_item_id", ""))
-            product_id = product_by_inventory_item.get(inventory_item_id)
-            if not product_id:
-                continue
-            available = level.get("available")
-            # Shopify sends null for untracked items; treat that as no signal
-            # rather than as zero stock, which would raise a false stockout alarm.
-            if available is None:
-                continue
-            totals[product_id] += max(0, int(available))
+        totals = inventory_totals(levels, product_by_inventory_item)
 
         if not totals:
             return 0
@@ -307,13 +329,10 @@ class ShopifySyncService:
                     organization_id=org_id,
                     product_id=product_id,
                     lead_time_days=14,
+                    reorder_point=max(5, int(stock * 0.1)),
                 )
                 db.add(item)
             item.stock_on_hand = stock
-            # Seed a reorder point only when one has never been set. Overwriting
-            # would silently discard a value the founder or the agents computed.
-            if not item.reorder_point:
-                item.reorder_point = max(5, int(stock * 0.1))
 
         db.commit()
         return len(totals)
@@ -356,10 +375,11 @@ class ShopifySyncService:
         Returns (orders_considered, sales_rows_written).
         """
         org_id = connection.organization_id
+        cls.lock_workspace(db, org_id)
 
         mappings = (
             db.query(ShopifyProductMapping)
-            .filter(ShopifyProductMapping.organization_id == org_id)
+            .filter(ShopifyProductMapping.organization_id == org_id, ShopifyProductMapping.connection_id == connection.id)
             .all()
         )
         # The mapper resolves line items by SKU. Blank SKUs are skipped rather than
@@ -368,7 +388,8 @@ class ShopifySyncService:
         sku_to_product_id = {
             mapping.sku: mapping.product_id for mapping in mappings if mapping.sku
         }
-        if not sku_to_product_id:
+        variant_to_product_id = {mapping.shopify_variant_id: mapping.product_id for mapping in mappings}
+        if not variant_to_product_id:
             return len(orders), 0
 
         # (product_id, date) -> [units, revenue]
@@ -377,7 +398,7 @@ class ShopifySyncService:
         )
 
         for order in orders:
-            for record in ShopifyOrderMapper.map_order(order, sku_to_product_id):
+            for record in ShopifyOrderMapper.map_order(order, sku_to_product_id, variant_to_product_id):
                 key = (record["product_id"], record["date"])
                 aggregates[key][0] += float(record["quantity"])
                 aggregates[key][1] += float(record["revenue"])
@@ -405,8 +426,6 @@ class ShopifySyncService:
         written = 0
         for (product_id, sale_date), (quantity, revenue) in aggregates.items():
             units = int(round(quantity))
-            if units <= 0:
-                continue
             unit_price = round(revenue / units, 2) if units else 0.0
 
             rows = by_key.get((product_id, sale_date), [])
@@ -419,7 +438,7 @@ class ShopifySyncService:
                 primary.revenue = round(revenue, 2)
                 for duplicate in duplicates:
                     db.delete(duplicate)
-            else:
+            elif units > 0:
                 db.add(
                     SalesRecord(
                         id=uuid.uuid4(),
@@ -431,7 +450,8 @@ class ShopifySyncService:
                         revenue=round(revenue, 2),
                     )
                 )
-            written += 1
+            if rows or units > 0:
+                written += 1
 
         db.commit()
         return len(orders), written
@@ -444,7 +464,7 @@ class ShopifySyncService:
         db: Session,
         connection: ShopifyConnection,
         job_type: str = "initial",
-    ) -> ShopifySyncJob:
+    ) -> Optional[ShopifySyncJob]:
         """
         Runs a full synchronisation: products -> inventory -> orders.
 
@@ -453,6 +473,8 @@ class ShopifySyncService:
         would drop every level and sale on a first sync.
         """
         job = cls.start_job(db, connection, job_type)
+        if job is None:
+            return None
 
         try:
             client = build_client(connection)
@@ -468,6 +490,7 @@ class ShopifySyncService:
                 for mapping in db.query(ShopifyProductMapping)
                 .filter(
                     ShopifyProductMapping.organization_id == connection.organization_id,
+                    ShopifyProductMapping.connection_id == connection.id,
                     ShopifyProductMapping.shopify_inventory_item_id.isnot(None),
                 )
                 .all()
@@ -477,11 +500,12 @@ class ShopifySyncService:
                 job.inventory_synced = cls.upsert_inventory_levels(db, connection, levels)
                 db.commit()
 
-            window_start = datetime.datetime.utcnow() - datetime.timedelta(
+            window_start = datetime.datetime.now(datetime.timezone.utc).date() - datetime.timedelta(
                 days=max(1, settings.SHOPIFY_ORDER_SYNC_DAYS)
             )
+            # Restatement requires every order on each touched calendar day.
             orders = await client.get_orders(
-                updated_at_min=window_start.replace(microsecond=0).isoformat() + "Z"
+                created_at_min=f"{window_start.isoformat()}T00:00:00Z"
             )
             orders_seen, sales_rows = cls.upsert_orders(db, connection, orders)
             job.orders_synced = orders_seen
@@ -540,6 +564,7 @@ class ShopifySyncService:
             db.query(ShopifyProductMapping)
             .filter(
                 ShopifyProductMapping.organization_id == org_id,
+                ShopifyProductMapping.connection_id == connection.id,
                 ShopifyProductMapping.shopify_inventory_item_id.isnot(None),
             )
             .all()
@@ -552,13 +577,9 @@ class ShopifySyncService:
         }
         levels = await client.get_inventory_levels(list(product_by_inventory_item.keys()))
 
-        shopify_totals: Dict[uuid.UUID, int] = defaultdict(int)
-        for level in levels:
-            mapping = product_by_inventory_item.get(str(level.get("inventory_item_id", "")))
-            available = level.get("available")
-            if not mapping or available is None:
-                continue
-            shopify_totals[mapping.product_id] += max(0, int(available))
+        shopify_totals = inventory_totals(levels, {
+            iid: mapping.product_id for iid, mapping in product_by_inventory_item.items()
+        })
 
         stored = {
             item.product_id: item.stock_on_hand
