@@ -4,6 +4,9 @@ import math
 import pandas as pd
 from typing import List, Dict, Any, Tuple
 from sqlalchemy.orm import Session
+from sqlalchemy import func, text
+from collections import defaultdict
+from app.services.sales_import_rules import snapshot_decision
 from app.models.product import Product
 from app.models.inventory import InventoryItem, SalesRecord
 from app.models.supplier import Supplier
@@ -22,6 +25,57 @@ class ImporterService:
     into EVE's tenant-scoped database structure. Designed to evolve into a user-facing
     import module.
     """
+
+    @staticmethod
+    def lock_sales_workspace(db, org_id):
+        # Same key as Shopify's snapshot writer: protect checks and inserts.
+        if db.get_bind().dialect.name == "postgresql":
+            db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                       {"key": f"eve-shopify:{org_id}"})
+
+    @classmethod
+    def persist_sales_snapshots(cls, db, org_id, sales_records):
+        """One daily aggregate per product. Reject ambiguous overlaps atomically.
+
+        Without a transaction/order ID, an overlapping CSV cannot be proven
+        additive. Identical daily quantities/revenue are treated as a replay;
+        different totals require explicit reconciliation rather than lost data.
+        """
+        aggregates = defaultdict(lambda: [0, 0.0])
+        for record in sales_records:
+            total = aggregates[(record.product_id, record.date)]
+            total[0] += record.quantity
+            total[1] += record.revenue
+        if not aggregates:
+            return []
+        db.flush()
+        ids = list({pid for pid, _ in aggregates})
+        days = {day for _, day in aggregates}
+        existing = {}
+        for start in range(0, len(ids), 500):
+            rows = db.query(SalesRecord.product_id, SalesRecord.date, func.sum(SalesRecord.quantity),
+                            func.sum(SalesRecord.revenue)).filter(
+                SalesRecord.organization_id == org_id,
+                SalesRecord.product_id.in_(ids[start:start + 500]),
+                SalesRecord.date >= min(days), SalesRecord.date <= max(days),
+            ).group_by(SalesRecord.product_id, SalesRecord.date).all()
+            existing.update({(pid, day): (qty, revenue) for pid, day, qty, revenue in rows})
+        errors = []
+        inserts = []
+        for (pid, day), (qty, revenue) in aggregates.items():
+            old_qty, old_revenue = existing.get((pid, day), (None, 0.0))
+            decision = snapshot_decision(old_qty, old_revenue, qty, revenue)
+            if decision == "conflict":
+                errors.append({"row": 0, "column": "date", "value": day.isoformat(),
+                               "message": f"Sales overlap for product {pid}: existing {old_qty} units; file {qty}. Reconcile the full day before importing."})
+            elif decision == "insert":
+                inserts.append(SalesRecord(organization_id=org_id, product_id=pid, date=day,
+                    quantity=qty, revenue=round(revenue, 2), unit_price=round(revenue / qty, 2) if qty else 0))
+        if errors:
+            db.rollback()
+            return errors
+        db.add_all(inserts)
+        return []
 
     @staticmethod
     def validate_schema(df: pd.DataFrame, required_fields: List[str]) -> Tuple[bool, List[str]]:
@@ -302,6 +356,7 @@ class ImporterService:
             }
 
         # Pass 2: Upsert records
+        cls.lock_sales_workspace(db, org_id)
         products_cache = {p.sku: p for p in db.query(Product).filter(Product.organization_id == org_id).all()}
         existing_items = db.query(InventoryItem).filter(InventoryItem.organization_id == org_id).all()
         inventory_cache = {item.product_id: item for item in existing_items}
@@ -471,6 +526,8 @@ class ImporterService:
                     continue
             if parsed_date is None:
                 errors.append({"row": row_num, "column": "date", "value": date_str, "message": f"Unable to parse date: '{date_str}'."})
+            elif parsed_date > datetime.date.today():
+                errors.append({"row": row_num, "column": "date", "value": date_str, "message": "Sales dates cannot be in the future."})
             else:
                 parsed_dates[index] = parsed_date
             
@@ -530,6 +587,7 @@ class ImporterService:
             }
 
         # Pass 2: Save to DB
+        cls.lock_sales_workspace(db, org_id)
         products_cache = {p.sku: p for p in db.query(Product).filter(Product.organization_id == org_id).all()}
         sales_to_add = []
         success_count = 0
@@ -578,8 +636,10 @@ class ImporterService:
             sales_to_add.append(sales_record)
             success_count += 1
             
-        if sales_to_add:
-            db.add_all(sales_to_add)
+        overlap_errors = cls.persist_sales_snapshots(db, org_id, sales_to_add)
+        if overlap_errors:
+            return {"status": "error", "total_rows": total_rows, "valid_rows": 0,
+                    "invalid_rows": total_rows, "duplicate_rows": 0, "missing_columns": [], "errors": overlap_errors}
         db.commit()
         return {
             "status": "success",
@@ -713,6 +773,7 @@ class ImporterService:
             }
 
         # Pass 2: Save to DB
+        cls.lock_sales_workspace(db, org_id)
         products_cache = {p.sku: p for p in db.query(Product).filter(Product.organization_id == org_id).all()}
         suppliers_cache = {s.name: s for s in db.query(Supplier).filter(Supplier.organization_id == org_id).all()}
         success_count = 0
@@ -800,6 +861,8 @@ class ImporterService:
                 except (ValueError, TypeError):
                     errors.append({"row": index + 1, "column": field, "value": str(raw), "message": "Invalid nonnegative numeric value."})
             raw_date = row.get("date")
+            if not pd.isna(row.get("sales_quantity")) and (raw_date is None or pd.isna(raw_date)):
+                errors.append({"row": index + 1, "column": "date", "value": None, "message": "Sales quantity requires a date."})
             if raw_date is not None and not pd.isna(raw_date):
                 parsed = pd.to_datetime(raw_date, errors="coerce")
                 if pd.isna(parsed) or parsed.date() > datetime.date.today():
@@ -840,6 +903,7 @@ class ImporterService:
         total_rows = len(df)
         df = df.reset_index(drop=True)
         
+        cls.lock_sales_workspace(db, org_id)
         products_cache = {p.sku: p for p in db.query(Product).filter(Product.organization_id == org_id).all()}
         existing_items = db.query(InventoryItem).filter(InventoryItem.organization_id == org_id).all()
         inventory_cache = {item.product_id: item for item in existing_items}
@@ -870,6 +934,7 @@ class ImporterService:
             
             if "unit_cost" in df.columns and not pd.isna(row["unit_cost"]): product.unit_cost = float(row["unit_cost"])
             if "selling_price" in df.columns and not pd.isna(row["selling_price"]): product.selling_price = float(row["selling_price"])
+            if "supplier_name" in df.columns and not pd.isna(row["supplier_name"]): product.supplier_name = str(row["supplier_name"]).strip()
             
             # Apply explicit CSV columns for variant fields
             if "size" in df.columns and not pd.isna(row.get("size", float("nan"))): product.size = str(row["size"]).strip()
@@ -878,7 +943,7 @@ class ImporterService:
             
             # Upsert Inventory Item
             inventory_item = inventory_cache.get(product.id)
-            if not inventory_item:
+            if not inventory_item and "quantity" in df.columns and not pd.isna(row["quantity"]):
                 inventory_item = InventoryItem(id=uuid.uuid4(), organization_id=org_id, product_id=product.id)
                 db.add(inventory_item)
                 inventory_cache[product.id] = inventory_item
@@ -888,6 +953,11 @@ class ImporterService:
                 if inventory_item.reorder_point is None:
                     inventory_item.reorder_point = max(5, int(inventory_item.stock_on_hand * 0.1))
                 
+            if inventory_item and "lead_time_days" in df.columns and not pd.isna(row.get("lead_time_days")):
+                inventory_item.lead_time_days = int(float(row["lead_time_days"]))
+            if inventory_item and "reorder_point" in df.columns and not pd.isna(row.get("reorder_point")):
+                inventory_item.reorder_point = int(float(row["reorder_point"]))
+
             # Sales Record
             if "date" in df.columns and "sales_quantity" in df.columns:
                 date_val = row.get("date")
@@ -897,7 +967,7 @@ class ImporterService:
                         
                         sales_qty_col = "sales_quantity" if "sales_quantity" in df.columns else "quantity"
                         sqty = int(float(row[sales_qty_col]))
-                        if sqty > 0:
+                        if sqty >= 0:
                             rev = sqty * product.selling_price
                             if "revenue" in df.columns and not pd.isna(row["revenue"]):
                                 rev = float(row["revenue"])
@@ -913,8 +983,10 @@ class ImporterService:
             
             success_count += 1
             
-        if sales_to_add:
-            db.add_all(sales_to_add)
+        overlap_errors = cls.persist_sales_snapshots(db, org_id, sales_to_add)
+        if overlap_errors:
+            return {"status": "error", "total_rows": total_rows, "valid_rows": 0,
+                    "invalid_rows": total_rows, "duplicate_rows": 0, "missing_columns": [], "errors": overlap_errors}
         
         db.flush()
         
