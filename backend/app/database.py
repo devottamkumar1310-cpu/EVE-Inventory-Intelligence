@@ -65,6 +65,8 @@ try:
     logger.info("[DB CONFIG] SQLAlchemy engine created (connection deferred until first use).")
 except Exception as e:
     logger.error(f"Failed to configure primary database engine: {e}")
+    if settings.is_production:
+        raise RuntimeError("Cannot configure production database") from e
     logger.warning("Falling back to local SQLite database 'eve_mvp.db'.")
     fallback_url = "sqlite:///eve_mvp.db"
     engine = create_engine(fallback_url, connect_args={"check_same_thread": False})
