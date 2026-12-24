@@ -377,6 +377,8 @@ async def global_exception_handler(request: Request, exc: Exception):
 
 
 app.include_router(inventory.router)
+from app.routes import purchase_planning
+app.include_router(purchase_planning.router)
 app.include_router(chat.router)
 app.include_router(dashboard.router)
 from app.routes import auth, profile, organization, clients, projects, tasks, finance, analytics, activity, intelligence, executive, feedback, observability, document_intelligence, health, recommendation_trace, account, waitlist, internal_analytics, integrations_shopify, integrations_messaging, billing
