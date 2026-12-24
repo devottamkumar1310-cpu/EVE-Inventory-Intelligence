@@ -27,8 +27,8 @@ export interface ReorderRecommendation {
   leadTimeDays: number | null;
   recommendedQty: number;
   avgDailySales: number;
-  estimatedRevenueProtected: number;
-  cashRequired: number;
+  estimatedRevenueExposure: number | null;
+  cashRequired: number | null;
   priority: "HIGH" | "MEDIUM" | "CRITICAL" | "LOW";
   confidenceScore: number | null; // null = no traceability record yet for this SKU
   decisionTraceId?: string;
@@ -50,6 +50,7 @@ interface LowStockItem {
   lead_time_days?: number | null;
   revenue_at_risk?: number | null;
   unit_cost?: number;
+  sales_history_days?: number;
   supplier_name?: string | null;
   recommended_order_qty?: number;
 }
@@ -72,8 +73,8 @@ export function ReorderCenter({ lowStockItems = [], confidenceBySku = {}, status
     const lead = item.lead_time_days ?? null;
     const recQty = item.recommended_order_qty ?? Math.max(0, item.shortage ?? 0);
     const cost = item.unit_cost || 0;
-    const cashNeeded = Math.round(recQty * cost);
-    const revProtected = item.revenue_at_risk ?? 0;
+    const cashNeeded = cost > 0 ? Math.round(recQty * cost * 100) / 100 : null;
+    const revProtected = item.revenue_at_risk ?? null;
     const priority: ReorderRecommendation["priority"] =
       daysRem !== null && daysRem <= 5 ? "CRITICAL" : daysRem !== null && daysRem <= 10 ? "HIGH" : "MEDIUM";
     const trace = confidenceBySku[item.sku];
@@ -90,16 +91,20 @@ export function ReorderCenter({ lowStockItems = [], confidenceBySku = {}, status
       leadTimeDays: lead,
       recommendedQty: recQty,
       avgDailySales: avgDaily,
-      estimatedRevenueProtected: revProtected,
+      estimatedRevenueExposure: revProtected,
       cashRequired: cashNeeded,
       priority,
       confidenceScore: trace ? Math.round(trace.score * (trace.score <= 1 ? 100 : 1)) : null,
       decisionTraceId: trace?.traceId,
-      why: `Current stock of ${item.stock_on_hand} units covers ${daysText} at the observed ${avgDaily.toLocaleString()}/day sales velocity, against a ${leadText} supplier lead time.`,
-      riskIfIgnored: revProtected > 0
-        ? `Projected revenue exposure of $${revProtected.toLocaleString()} if this SKU stocks out before the next delivery.`
-        : `Stock is projected to run below the reorder point before the next delivery window.`,
-      expectedImpact: `Reordering ${recQty.toLocaleString()} units commits $${cashNeeded.toLocaleString()} of working capital${revProtected > 0 ? ` to protect $${revProtected.toLocaleString()} of at-risk revenue` : ""}.`,
+      why: item.sales_history_days === 0 ? "No observed sales history; quantity is based on the configured reorder threshold, not a demand forecast." : `Current stock of ${item.stock_on_hand} units covers ${daysText} at the observed ${avgDaily.toLocaleString()}/day sales velocity, against a ${leadText} supplier lead time.`,
+      riskIfIgnored: revProtected === null
+        ? "Revenue exposure is unavailable until price and sales history are known."
+        : revProtected > 0
+          ? `Estimated gross revenue exposure before the earliest delivery: $${revProtected.toLocaleString()}.`
+          : "No lead-time revenue gap estimated from the available sales history.",
+      expectedImpact: cashNeeded === null
+        ? `Suggested quantity: ${recQty.toLocaleString()} units. Add unit cost to estimate the purchase outlay.`
+        : `Ordering ${recQty.toLocaleString()} units requires approximately $${cashNeeded.toLocaleString()}. Delivery timing and actual demand determine the outcome.`,
       status: "PENDING",
     };
   });
@@ -154,7 +159,7 @@ export function ReorderCenter({ lowStockItems = [], confidenceBySku = {}, status
       "Supplier",
       "Lead Time Days",
       "Recommended Qty",
-      "Estimated Revenue Protected ($)",
+      "Estimated Revenue Exposure ($)",
       "Cash Required ($)",
       "Priority",
       "Confidence (%)",
@@ -168,7 +173,7 @@ export function ReorderCenter({ lowStockItems = [], confidenceBySku = {}, status
       `"${r.supplier || "Not on file"}"`,
       r.leadTimeDays ?? "",
       r.recommendedQty,
-      r.estimatedRevenueProtected,
+      r.estimatedRevenueExposure,
       r.cashRequired,
       r.priority,
       r.confidenceScore ?? "Not yet evaluated",
@@ -190,12 +195,12 @@ export function ReorderCenter({ lowStockItems = [], confidenceBySku = {}, status
   };
 
   // Aggregates
-  const totalRevenueProtected = recommendations
+  const totalRevenueExposure = recommendations
     .filter((r) => r.status !== "IGNORED")
-    .reduce((acc, r) => acc + r.estimatedRevenueProtected, 0);
+    .reduce((acc, r) => acc + (r.estimatedRevenueExposure ?? 0), 0);
   const totalCashRequired = recommendations
     .filter((r) => r.status !== "IGNORED")
-    .reduce((acc, r) => acc + r.cashRequired, 0);
+    .reduce((acc, r) => acc + (r.cashRequired ?? 0), 0);
   const pendingCount = recommendations.filter((r) => (r.status || "PENDING") === "PENDING").length;
 
   return (
@@ -233,12 +238,12 @@ export function ReorderCenter({ lowStockItems = [], confidenceBySku = {}, status
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mt-6 pt-6 border-t border-border">
           <div className="bg-muted/40 rounded-lg p-3.5 border border-border">
             <div className="text-xs font-medium text-muted-foreground uppercase tracking-wider mb-1 flex items-center gap-1.5">
-              <DollarSign className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" /> Est. Revenue Protected
+              <DollarSign className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" /> Est. Revenue Exposure
             </div>
             <div className="text-xl font-bold text-emerald-600 dark:text-emerald-400">
-              ${totalRevenueProtected.toLocaleString()}
+              ${totalRevenueExposure.toLocaleString()}
             </div>
-            <p className="text-[11px] text-muted-foreground mt-0.5">Top-line revenue safeguarded</p>
+            <p className="text-[11px] text-muted-foreground mt-0.5">Known exposure before earliest delivery; missing estimates excluded</p>
           </div>
 
           <div className="bg-muted/40 rounded-lg p-3.5 border border-border">
@@ -248,7 +253,7 @@ export function ReorderCenter({ lowStockItems = [], confidenceBySku = {}, status
             <div className="text-xl font-bold text-amber-600 dark:text-amber-400">
               ${totalCashRequired.toLocaleString()}
             </div>
-            <p className="text-[11px] text-muted-foreground mt-0.5">Required inventory outlay</p>
+            <p className="text-[11px] text-muted-foreground mt-0.5">Known purchase outlay; missing costs excluded</p>
           </div>
 
           <div className="bg-muted/40 rounded-lg p-3.5 border border-border">
@@ -303,7 +308,7 @@ export function ReorderCenter({ lowStockItems = [], confidenceBySku = {}, status
                 <th className="py-3.5 px-4">Supplier</th>
                 <th className="py-3.5 px-3 text-center">Lead Time</th>
                 <th className="py-3.5 px-3 text-right">Rec. Qty</th>
-                <th className="py-3.5 px-4 text-right">Est. Rev Protected</th>
+                <th className="py-3.5 px-4 text-right">Est. Rev Exposure</th>
                 <th className="py-3.5 px-4 text-right">Cash Required</th>
                 <th className="py-3.5 px-3 text-center">Priority</th>
                 <th className="py-3.5 px-3 text-center">Confidence</th>
@@ -385,10 +390,10 @@ export function ReorderCenter({ lowStockItems = [], confidenceBySku = {}, status
                         +{item.recommendedQty.toLocaleString()}
                       </td>
                       <td className="py-3.5 px-4 text-right font-semibold text-emerald-600 dark:text-emerald-400">
-                        ${item.estimatedRevenueProtected.toLocaleString()}
+                        {item.estimatedRevenueExposure === null ? "Unknown" : `$${item.estimatedRevenueExposure.toLocaleString()}`}
                       </td>
                       <td className="py-3.5 px-4 text-right font-medium text-amber-600 dark:text-amber-400">
-                        ${item.cashRequired.toLocaleString()}
+                        {item.cashRequired === null ? "Unknown" : `$${item.cashRequired.toLocaleString()}`}
                       </td>
                       <td className="py-3.5 px-3 text-center">
                         <span

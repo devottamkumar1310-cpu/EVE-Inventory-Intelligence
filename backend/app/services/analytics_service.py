@@ -21,6 +21,7 @@ from app.models.inventory import InventoryItem, SalesRecord
 from app.fashion.sell_through import calculate_sell_through_rate
 from app.fashion.dead_stock import detect_dead_stock
 from app.fashion.demand_forecast import calculate_replenishment_metrics
+from app.fashion.inventory_math import daily_series_by_product, velocity, positive_money
 import asyncio
 import concurrent.futures
 from app.core.orchestrator.orchestrator import IntelligenceOrchestrator
@@ -70,42 +71,24 @@ class AnalyticsService:
         import uuid
         if isinstance(organization_id, str):
             organization_id = uuid.UUID(organization_id)
-        # Fetch sales aggregates grouped by SKU
-        sales_data = db.query(
-            Product.sku,
-            SalesRecord.date,
-            func.sum(SalesRecord.quantity).label("daily_qty")
-        ).join(SalesRecord, Product.id == SalesRecord.product_id)\
-         .filter(Product.organization_id == organization_id)\
-         .group_by(Product.sku, SalesRecord.date).all()
+        series = cls.get_daily_sales_series(db, organization_id)
+        # Preserve the public SKU-keyed interface for existing callers.
+        products = db.query(Product.id, Product.sku).filter(
+            Product.organization_id == organization_id
+        ).all()
+        return {sku: velocity(series[pid]) for pid, sku in products if pid in series}
 
-        # Group dates and quantities per SKU
-        sku_series = {}
-        for row in sales_data:
-            sku = row[0]
-            qty = row[2]
-            if sku not in sku_series:
-                sku_series[sku] = []
-            sku_series[sku].append(qty)
-
-        # Compute average and standard deviation
-        import math
-        velocities = {}
-        for sku, series in sku_series.items():
-            n = len(series)
-            if n == 0:
-                velocities[sku] = {"avg": 0.0, "std_dev": 0.0}
-                continue
-                
-            avg = sum(series) / n
-            
-            # Standard deviation calculation
-            variance = sum((x - avg) ** 2 for x in series) / n
-            std_dev = math.sqrt(variance)
-            
-            velocities[sku] = {"avg": round(avg, 3), "std_dev": round(std_dev, 3)}
-
-        return velocities
+    @staticmethod
+    def get_daily_sales_series(db, organization_id):
+        today = datetime.datetime.now(datetime.timezone.utc).date()
+        rows = db.query(
+            SalesRecord.product_id, SalesRecord.date, func.sum(SalesRecord.quantity)
+        ).filter(
+            SalesRecord.organization_id == organization_id,
+            SalesRecord.date >= today - datetime.timedelta(days=90),
+            SalesRecord.date < today
+        ).group_by(SalesRecord.product_id, SalesRecord.date).all()
+        return daily_series_by_product(rows, today)
 
     @classmethod
     def get_inventory_analysis(cls, db: Session, organization_id: int) -> Dict[str, Any]:
@@ -143,7 +126,8 @@ class AnalyticsService:
         items = db.query(InventoryItem).options(joinedload(InventoryItem.product))\
                   .filter(InventoryItem.organization_id == organization_id).all()
                   
-        velocities = cls.calculate_sales_velocities(db, organization_id)
+        sales_series_map = cls.get_daily_sales_series(db, organization_id)
+        velocities = {pid: velocity(series) for pid, series in sales_series_map.items()}
         
         sku_analyses = []
         out_of_stock_count = 0
@@ -153,19 +137,22 @@ class AnalyticsService:
         total_reorder_cost = 0.0
         
         # Fetch sales quantities for Sell Through Calculations (past 30 days) in bulk
-        thirty_days_ago = datetime.date.today() - datetime.timedelta(days=30)
-        thirty_day_sales = db.query(SalesRecord.product_id, func.sum(SalesRecord.quantity))\
+        today_utc = datetime.datetime.now(datetime.timezone.utc).date()
+        thirty_days_ago = today_utc - datetime.timedelta(days=30)
+        thirty_day_sales = db.query(SalesRecord.product_id, func.sum(SalesRecord.quantity), func.sum(SalesRecord.revenue))\
                              .filter(SalesRecord.organization_id == organization_id)\
-                             .filter(SalesRecord.date >= thirty_days_ago)\
+                             .filter(SalesRecord.date >= thirty_days_ago, SalesRecord.date < today_utc)\
                              .group_by(SalesRecord.product_id).all()
         sales_qty_map = {row[0]: int(row[1]) for row in thirty_day_sales if row[1] is not None}
         # Calculate ABC revenue classifications in bulk (A: top 80% revenue, B: next 15%, C: remaining 5%)
+        revenue_map = {row[0]: max(0.0, float(row[2] or 0.0)) for row in thirty_day_sales}
         sku_revenue_map = {}
         for item in items:
             prod = item.product
-            qty_sold_30 = sales_qty_map.get(prod.id, 0)
-            revenue_30 = qty_sold_30 * (prod.selling_price or 40.0)
-            sku_revenue_map[prod.sku] = revenue_30
+            if prod is None:
+                continue
+            revenue_30 = revenue_map.get(prod.id, 0.0)
+            sku_revenue_map[prod.id] = revenue_30
 
         sorted_skus = sorted(sku_revenue_map.keys(), key=lambda s: sku_revenue_map[s], reverse=True)
         total_rev_30 = sum(sku_revenue_map.values())
@@ -174,29 +161,17 @@ class AnalyticsService:
         cumulative_rev = 0.0
         for s in sorted_skus:
             rev = sku_revenue_map[s]
-            cumulative_rev += rev
             if total_rev_30 <= 0.001:
                 abc_classifications[s] = "C"
             else:
                 ratio = cumulative_rev / total_rev_30
-                if ratio <= 0.80:
+                if ratio < 0.80:
                     abc_classifications[s] = "A"
-                elif ratio <= 0.95:
+                elif ratio < 0.95:
                     abc_classifications[s] = "B"
                 else:
                     abc_classifications[s] = "C"
-
-        # Bulk fetch all historical sales records to prevent N+1 queries in the engines
-        all_sales_records = db.query(SalesRecord.product_id, SalesRecord.quantity)\
-                              .filter(SalesRecord.organization_id == organization_id)\
-                              .order_by(SalesRecord.date.asc()).all()
-        sales_series_map = {}
-        for row in all_sales_records:
-            pid = row[0]
-            qty = float(row[1]) if row[1] is not None else 0.0
-            if pid not in sales_series_map:
-                sales_series_map[pid] = []
-            sales_series_map[pid].append(qty)
+            cumulative_rev += rev
 
         valid_items = []
         for item in items:
@@ -233,7 +208,7 @@ class AnalyticsService:
             tasks = []
             for item in valid_items:
                 product = item.product
-                vel_info = velocities.get(product.sku, {"avg": 0.0, "std_dev": 0.0})
+                vel_info = velocities.get(product.id, {"avg": 0.0, "std_dev": 0.0})
                 sku_sales = sales_series_map.get(product.id, [])
                 context = EngineContext(
                     sku=product.sku,
@@ -244,16 +219,16 @@ class AnalyticsService:
                     organization_id=organization_id,
                     parameters={
                         "sales_series_override": sku_sales,
-                        "unit_cost_override": product.unit_cost or 20.0,
+                        "unit_cost_override": product.unit_cost or 0.0,
                         # Same idea as the two overrides above: the caller already
                         # has this in memory from the bulk `items` fetch, so engines
                         # that would otherwise re-query Product/ProcessedDocument
                         # per SKU can use it directly. Each engine still falls back
                         # to its original query when an override key is absent, so
                         # any OTHER caller of these engines is unaffected.
-                        "selling_price_override": product.selling_price or 40.0,
+                        "selling_price_override": product.selling_price or 0.0,
                         "invoices_override": all_invoices,
-                        "abc_classifications": abc_classifications
+                        "abc_classifications": {product.sku: abc_classifications.get(product.id, "C")}
                     }
                 )
                 tasks.append(orchestrator.run_pipeline(context))
@@ -267,7 +242,7 @@ class AnalyticsService:
             sku = product.sku
             
             # Fetch velocity parameters
-            vel_info = velocities.get(sku, {"avg": 0.0, "std_dev": 0.0})
+            vel_info = velocities.get(product.id, {"avg": 0.0, "std_dev": 0.0})
             avg_daily_sales = vel_info["avg"]
             std_dev = vel_info["std_dev"]
             
@@ -288,8 +263,8 @@ class AnalyticsService:
                 abc_class = "B"
                 revenue_at_risk = 0.0
                 margin_at_risk = 0.0
-                working_capital_locked = item.stock_on_hand * (product.unit_cost or 20.0)
-                is_dead = detect_dead_stock(item.stock_on_hand, avg_daily_sales)
+                working_capital_locked = item.stock_on_hand * (product.unit_cost or 0.0)
+                is_dead = len(sales_series_map.get(product.id, [])) >= 30 and detect_dead_stock(item.stock_on_hand, avg_daily_sales)
                 
                 trace_data = {
                     "current_inventory": item.stock_on_hand,
@@ -301,8 +276,8 @@ class AnalyticsService:
                     "reorder_point": 0,
                     "eoq_adjustment": 0,
                     "revenue_at_risk": 0.0,
-                    "unit_cost": product.unit_cost or 20.0,
-                    "selling_price": product.selling_price or 50.0,
+                    "unit_cost": product.unit_cost or 0.0,
+                    "selling_price": product.selling_price or 0.0,
                     "avg_daily_sales": avg_daily_sales
                 }
                 
@@ -358,8 +333,8 @@ class AnalyticsService:
                     "reorder_point": int(reorder_point),
                     "eoq_adjustment": int(reorder_qty),
                     "revenue_at_risk": 0.0, # Will be populated later
-                    "unit_cost": product.unit_cost or 20.0,
-                    "selling_price": product.selling_price or 50.0,
+                    "unit_cost": product.unit_cost or 0.0,
+                    "selling_price": product.selling_price or 0.0,
                     "avg_daily_sales": avg_daily_sales
                 }
                 
@@ -383,14 +358,18 @@ class AnalyticsService:
                     signals.append(f"Adjusted forecast: {adjusted_forecast:.1f} (Raw: {forecast_val:.1f})")
                 
                 if not product.unit_cost or product.unit_cost <= 0:
-                    msg = "Missing Unit Cost: Applied default $20.00 cost assumption. Financial risks may be inaccurate."
+                    msg = "Missing Unit Cost: Cost-based totals exclude this item until its COGS is supplied."
                     if msg not in reasoning:
                         reasoning.append(msg)
                     signals.append("Missing COGS Data")
                     data_quality_warnings.append("Missing COGS Data")
                     
-                if not sales_qty_map.get(product.id):
-                    data_quality_warnings.append("No historical sales data")
+                if not sales_series_map.get(product.id):
+                    data_quality_warnings.append("No observed sales history in the last 90 completed days")
+                elif len(sales_series_map[product.id]) < 30:
+                    data_quality_warnings.append("Less than 30 completed days since first observed sale")
+                if not product.selling_price or product.selling_price <= 0:
+                    data_quality_warnings.append("Missing selling price; revenue exposure unavailable")
                 
                 # Pull Phase 2 Prioritization metrics
                 priority_score = pipeline_res.get("priority_score", 50)
@@ -403,6 +382,12 @@ class AnalyticsService:
                 
                 trace_data["revenue_at_risk"] = revenue_at_risk
             
+            if not product.unit_cost or product.unit_cost <= 0:
+                if "Missing COGS Data" not in data_quality_warnings:
+                    data_quality_warnings.append("Missing COGS Data")
+            if not product.selling_price or product.selling_price <= 0:
+                if "Missing selling price; revenue exposure unavailable" not in data_quality_warnings:
+                    data_quality_warnings.append("Missing selling price; revenue exposure unavailable")
             # Record the observed velocity, but do NOT overwrite safety_stock/reorder_point here:
             # those are founder-configured thresholds that /api/inventory/alerts (the canonical
             # low-stock/reorder source used by Inventory Intelligence, Dashboard, and Finance)
@@ -420,7 +405,7 @@ class AnalyticsService:
             # Count aggregations
             if item.stock_on_hand <= 0:
                 out_of_stock_count += 1
-            elif item.stock_on_hand < metrics["reorder_point"]:
+            elif item.stock_on_hand <= metrics["reorder_point"]:
                 low_stock_count += 1
                 
             if is_dead:
@@ -430,12 +415,13 @@ class AnalyticsService:
             
             # Reorder cost = unit_cost * recommended_reorder_qty if below ROP
             reorder_qty = 0
-            if item.stock_on_hand < metrics["reorder_point"]:
+            if item.stock_on_hand <= metrics["reorder_point"]:
                 reorder_qty = metrics["recommended_reorder_qty"]
-                total_reorder_cost += (product.unit_cost * reorder_qty)
+                total_reorder_cost += max(0.0, product.unit_cost or 0.0) * reorder_qty
                 
             sku_analyses.append({
                 "sku": sku,
+                "product_id": str(product.id),
                 "name": product.name,
                 "category": product.category,
                 "size": getattr(product, 'size', None),
@@ -476,9 +462,11 @@ class AnalyticsService:
 
         # --- Variant Aggregation Logic ---
         aggregated_analyses = {}
+        product_by_id = {str(item.product_id): item.product for item in valid_items}
         for analysis in sku_analyses:
-            parent_id = next((item.product.parent_product_id for item in items if item.product.sku == analysis["sku"]), None)
-            group_key = parent_id if parent_id else analysis["sku"]
+            source_product = product_by_id.get(analysis["product_id"])
+            parent_id = source_product.parent_product_id if source_product else None
+            group_key = ("parent", parent_id) if parent_id else ("product", analysis["product_id"])
             
             if group_key not in aggregated_analyses:
                 aggregated_analyses[group_key] = analysis.copy()
@@ -513,8 +501,9 @@ class AnalyticsService:
                     max_len_hist = max(len(hist1), len(hist2))
                     summed_hist = []
                     for i in range(max_len_hist):
-                        val1 = hist1[i] if i < len(hist1) else 0.0
-                        val2 = hist2[i] if i < len(hist2) else 0.0
+                        j1, j2 = i - (max_len_hist - len(hist1)), i - (max_len_hist - len(hist2))
+                        val1 = hist1[j1] if j1 >= 0 else 0.0
+                        val2 = hist2[j2] if j2 >= 0 else 0.0
                         summed_hist.append(val1 + val2)
                     existing_trace["historical_demand"] = summed_hist
                     
@@ -540,6 +529,7 @@ class AnalyticsService:
                 existing["revenue_at_risk"] += analysis["revenue_at_risk"]
                 existing["margin_at_risk"] += analysis["margin_at_risk"]
                 existing["working_capital_locked"] += analysis["working_capital_locked"]
+                existing["data_quality_warnings"] = list(dict.fromkeys(existing["data_quality_warnings"] + analysis["data_quality_warnings"]))
                 
                 if analysis["is_dead_stock"] and not existing["is_dead_stock"]:
                     existing["is_dead_stock"] = True
@@ -550,8 +540,9 @@ class AnalyticsService:
                     aggregated_analyses[group_key]["sales_by_size"] = {}
                 
                 # Fetch recent sales for this specific SKU (analysis["sku"])
-                sku_sales = sales_qty_map.get(analysis["sku"], 0)
-                aggregated_analyses[group_key]["sales_by_size"][analysis["size"]] = sku_sales
+                sku_sales = sales_qty_map.get(uuid.UUID(analysis["product_id"]), 0)
+                by_size = aggregated_analyses[group_key]["sales_by_size"]
+                by_size[analysis["size"]] = by_size.get(analysis["size"], 0) + sku_sales
                 
         # Perform size curve analysis on aggregated groups
         try:
@@ -650,6 +641,7 @@ class AnalyticsService:
             "dead_stock_skus": dead_stock_count,
             "average_risk_score": round(avg_risk, 1),
             "estimated_reorder_cost": round(total_reorder_cost, 2),
+            "reorder_cost_missing_skus": sum(1 for row in sku_analyses if row["reorder_quantity"] > 0 and "Missing COGS Data" in row["data_quality_warnings"]),
 
             # Prioritization outputs
             "business_health_score": business_health_score,
@@ -687,26 +679,18 @@ class AnalyticsService:
         avg_price_map = {row[0]: float(row[1]) for row in avg_prices if row[1] is not None}
 
         # Bulk fetch sales quantities for past 30 days
-        thirty_days_ago = datetime.date.today() - datetime.timedelta(days=30)
+        today_utc = datetime.datetime.now(datetime.timezone.utc).date()
+        thirty_days_ago = today_utc - datetime.timedelta(days=30)
         thirty_day_sales = db.query(SalesRecord.product_id, func.sum(SalesRecord.quantity))\
                              .filter(SalesRecord.organization_id == organization_id)\
-                             .filter(SalesRecord.date >= thirty_days_ago)\
+                             .filter(SalesRecord.date >= thirty_days_ago, SalesRecord.date < today_utc)\
                              .group_by(SalesRecord.product_id).all()
         sales_qty_map = {row[0]: int(row[1]) for row in thirty_day_sales if row[1] is not None}
         
-        # Bulk fetch all historical sales records to prevent N+1 queries in the engines
-        all_sales_records = db.query(SalesRecord.product_id, SalesRecord.quantity)\
-                              .filter(SalesRecord.organization_id == organization_id)\
-                              .order_by(SalesRecord.date.asc()).all()
-        sales_series_map = {}
-        for row in all_sales_records:
-            pid = row[0]
-            qty = float(row[1]) if row[1] is not None else 0.0
-            if pid not in sales_series_map:
-                sales_series_map[pid] = []
-            sales_series_map[pid].append(qty)
-            
+        sales_series_map = cls.get_daily_sales_series(db, organization_id)
+
         recommendations = []
+        missing_financial_data_count = 0
         total_profit_impact = 0.0
         total_revenue_impact = 0.0
         current_margin_sum = 0.0
@@ -726,12 +710,12 @@ class AnalyticsService:
                     sku=item.product.sku,
                     stock_on_hand=item.stock_on_hand,
                     lead_time_days=item.lead_time_days,
-                    avg_daily_sales=item.avg_daily_sales or 0.0,
+                    avg_daily_sales=velocity(sku_sales)["avg"],
                     db=db,
                     organization_id=organization_id,
                     parameters={
                         "sales_series_override": sku_sales,
-                        "unit_cost_override": item.product.unit_cost or 20.0
+                        "unit_cost_override": item.product.unit_cost or 0.0
                     }
                 )
                 tasks.append(orchestrator.run_pipeline(context))
@@ -743,10 +727,13 @@ class AnalyticsService:
             product = item.product
             
             # Use cached average price
-            current_price = avg_price_map.get(product.id, 50.0)
+            current_price = positive_money(avg_price_map.get(product.id)) or positive_money(product.selling_price)
             
             # Define margin: (price - cost) / price
-            unit_cost = product.unit_cost
+            unit_cost = positive_money(product.unit_cost)
+            if current_price is None or unit_cost is None:
+                missing_financial_data_count += 1
+                continue
             if current_price > 0:
                 current_margin = (current_price - unit_cost) / current_price
             else:
@@ -793,7 +780,7 @@ class AnalyticsService:
             elif stockout_risk_score >= 70.0:
                 price_change_pct = 0.10 # 10% increase to slow runout rate
                 reason = "High stockout risk. Increasing price to slow velocity and capture margin."
-            elif detect_dead_stock(item.stock_on_hand, item.avg_daily_sales):
+            elif len(sales_series_map.get(product.id, [])) >= 30 and detect_dead_stock(item.stock_on_hand, velocity(sales_series_map[product.id])["avg"]):
                 price_change_pct = -0.20 # 20% markdown clearance
                 reason = "Dead stock detected. Mark down 20% to clear warehouse space."
             else:
@@ -835,7 +822,7 @@ class AnalyticsService:
             current_margin_sum += current_margin
             recommended_margin_sum += rec_margin
             
-            confidence = 0.88 if product.category.lower() in ["outerwear", "dresses"] else 0.92
+            confidence = 0.35  # elasticity is an assumption, not a fitted model
             recommendations.append({
                 "sku": product.sku,
                 "name": product.name,
@@ -852,9 +839,9 @@ class AnalyticsService:
                 "recommendation_reason": reason,
                 "confidence_score": confidence,
                 "explainability": {
-                    "method": "Price Elasticity & Stockout Risk analysis",
+                    "method": "Scenario estimate using assumed price elasticity (not a fitted forecast)",
                     "factors": [
-                        f"Price elasticity: {elasticity}",
+                        f"Assumed price elasticity: {elasticity}",
                         f"Projected volume change: {qty_change_pct * 100.0:.1f}%",
                         f"Unit cost: ${unit_cost:.2f}",
                         f"Stockout risk factor: {stockout_risk_score:.1f}%"
@@ -866,7 +853,7 @@ class AnalyticsService:
                 }
             })
 
-        n_items = len(items)
+        n_items = len(recommendations)
         avg_curr_m = (current_margin_sum / n_items) * 100.0 if n_items else 0.0
         avg_rec_m = (recommended_margin_sum / n_items) * 100.0 if n_items else 0.0
 
@@ -876,6 +863,7 @@ class AnalyticsService:
             "average_recommended_margin": round(avg_rec_m, 2),
             "estimated_revenue_impact": round(total_revenue_impact, 2),
             "estimated_profit_impact": round(total_profit_impact, 2),
+            "excluded_missing_financial_data": missing_financial_data_count,
             "recommendations": recommendations
         }
 

@@ -32,6 +32,7 @@ class IntelligenceOrchestrator:
                     elif name == "optimization_engine":
                         context.parameters["reorder_point"] = output.data.get("reorder_point")
                         context.parameters["safety_stock"] = output.data.get("safety_stock")
+                        context.parameters["adjusted_forecast"] = output.data.get("adjusted_forecast")
             except Exception as e:
                 logger.error(f"Engine {name} execution failed: {str(e)}")
                 outputs[name] = EngineOutput(

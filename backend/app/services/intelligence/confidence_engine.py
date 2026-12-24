@@ -1,5 +1,7 @@
 import logging
 import uuid
+from datetime import datetime, timezone, timedelta
+from app.fashion.inventory_math import daily_series_by_product
 from typing import List
 from app.core.orchestrator.base_engine import BaseEngine, EngineContext, EngineOutput
 from app.models.product import Product
@@ -33,18 +35,23 @@ class ConfidenceEngine(BaseEngine):
                 ).first()
                 
                 if product:
-                    records = db.query(SalesRecord.quantity).filter(
+                    today = datetime.now(timezone.utc).date()
+                    records = db.query(SalesRecord.product_id, SalesRecord.date, SalesRecord.quantity).filter(
                         SalesRecord.organization_id == org_id,
-                        SalesRecord.product_id == product.id
-                    ).order_by(SalesRecord.date.asc()).all()
-                    sales_series = [float(r[0]) for r in records if r[0] is not None]
+                        SalesRecord.product_id == product.id,
+                        SalesRecord.date >= today - timedelta(days=90),
+                        SalesRecord.date < today,
+                    ).all()
+                    sales_series = daily_series_by_product(records, today).get(product.id, [])
 
-            # 2. Defaults if database is empty/not provided
             n = len(sales_series)
-            if not sales_series:
-                daily_vel = context.avg_daily_sales if context.avg_daily_sales > 0 else 5.0
-                sales_series = [daily_vel] * 10
-                n = 10
+            if not n or not any(x > 0 for x in sales_series):
+                return EngineOutput(
+                    engine_name=self.name, success=True,
+                    data={"confidence_score": 0.10, "data_quality": "poor",
+                          "confidence_factors": ["No observed positive sales history; reliability unknown."]},
+                    confidence_weight=0.10,
+                )
 
             score = 0.50
             factors = []
@@ -109,7 +116,10 @@ class ConfidenceEngine(BaseEngine):
                         factors.append("Low model consensus (high variance across models).")
 
             # Constrain confidence score between 0.10 and 1.00
-            final_score = round(max(0.10, min(1.00, score)), 2)
+            active_days = sum(x > 0 for x in sales_series)
+            # Heuristic quality score, not a calibrated forecast probability.
+            cap = 0.35 if active_days < 3 else 0.60 if n < 20 else 0.85
+            final_score = round(max(0.10, min(cap, score)), 2)
 
             return EngineOutput(
                 engine_name=self.name,

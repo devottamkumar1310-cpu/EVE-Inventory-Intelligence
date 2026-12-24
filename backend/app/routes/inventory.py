@@ -607,10 +607,10 @@ def get_inventory_alerts(
     from sqlalchemy.orm import joinedload
     from sqlalchemy import func as sqlfunc
     from app.models.inventory import InventoryItem, SalesRecord
-    from app.models.recommendation_trace import RecommendationTrace
+    from app.fashion.inventory_math import daily_series_by_product, velocity, financial_exposure, replenishment, positive_money
 
     org_id = token_context["organization_id"]
-    thirty_days_ago = datetime.date.today() - datetime.timedelta(days=30)
+    today = datetime.datetime.now(datetime.timezone.utc).date()
 
     # Load all inventory items with their associated products
     items = (
@@ -620,52 +620,38 @@ def get_inventory_alerts(
         .all()
     )
 
-    # Bulk-fetch 30-day sales velocity per product for days-of-supply calculation
-    thirty_day_sales = db.query(
-        SalesRecord.product_id,
-        sqlfunc.sum(SalesRecord.quantity).label("qty_30d")
+    # Compute recent velocity from completed calendar days, not rounded
+    # display values or stale decisions from unrelated recommendation types.
+    daily_rows = db.query(
+        SalesRecord.product_id, SalesRecord.date, sqlfunc.sum(SalesRecord.quantity)
     ).filter(
         SalesRecord.organization_id == org_id,
-        SalesRecord.date >= thirty_days_ago,
-        SalesRecord.quantity > 0
-    ).group_by(SalesRecord.product_id).all()
-
-    qty_30d_map = {row[0]: int(row[1]) for row in thirty_day_sales if row[1] is not None}
-
-    # Collect product IDs that have had at least one sale in the last 30 days
-    recent_ids = set(qty_30d_map.keys())
-
-    # Pull revenue-at-risk from seeded recommendation traces keyed by SKU
-    trace_rows = db.query(
-        RecommendationTrace
-    ).filter(
-        RecommendationTrace.organization_id == org_id,
-        RecommendationTrace.recommendation_type.in_(["low_stock", "dead_stock", "reorder", "markdown", "optimization"])
-    ).all()
-
-    trace_by_sku: dict = {}
-    for t in trace_rows:
-        for sku in (t.related_skus or []):
-            trace_by_sku[sku] = t
+        SalesRecord.date >= today - datetime.timedelta(days=90),
+        SalesRecord.date < today,
+    ).group_by(SalesRecord.product_id, SalesRecord.date).all()
+    series_by_id = daily_series_by_product(daily_rows, today)
 
     low_stock = []
     dead_stock = []
 
     for item in items:
         prod = item.product
-        qty_30d = qty_30d_map.get(prod.id, 0)
-        avg_daily = round(qty_30d / 30.0, 2) if qty_30d > 0 else 0.0
+        if prod is None:
+            continue
+        history = series_by_id.get(prod.id, [])
+        recent = history[-30:]
+        stats = velocity(recent)
+        avg_daily = stats["avg"]
         days_of_supply = round(item.stock_on_hand / avg_daily, 1) if avg_daily > 0 else None
-
+        exposure = financial_exposure(avg_daily, item.lead_time_days, item.stock_on_hand, prod.unit_cost, prod.selling_price)
         if item.stock_on_hand <= item.reorder_point:
-            trace = trace_by_sku.get(prod.sku)
-            revenue_at_risk = None
-            if trace and trace.estimated_financial_impact:
-                revenue_at_risk = round(float(trace.estimated_financial_impact), 2)
-            elif avg_daily > 0 and item.lead_time_days:
-                # Stockout gap = lead_time - days_of_supply (clamped to 0)
-                gap_days = max(0.0, item.lead_time_days - (days_of_supply or 0.0))
-                revenue_at_risk = round(gap_days * avg_daily * (prod.selling_price or 0.0), 2)
+            revenue_at_risk = exposure["revenue_at_risk"] if recent else None
+            # Respect a merchant-configured trigger even if it is above
+            # the model's reorder point. Order only the net coverage deficit.
+            import math
+            safety, _, _ = replenishment(avg_daily, stats["std_dev"], item.lead_time_days, item.stock_on_hand)
+            target = max(item.reorder_point, math.ceil(avg_daily * (max(0, item.lead_time_days) + 5) + safety))
+            order_qty = max(0, target - item.stock_on_hand)
 
             low_stock.append({
                 "sku": prod.sku,
@@ -674,31 +660,24 @@ def get_inventory_alerts(
                 "stock_on_hand": item.stock_on_hand,
                 "reorder_point": item.reorder_point,
                 "shortage": max(0, item.reorder_point - item.stock_on_hand),
-                "avg_daily_sales": avg_daily,
+                "avg_daily_sales": round(avg_daily, 3),
+                "sales_history_days": len(recent),
                 "days_of_supply": days_of_supply,
                 "lead_time_days": item.lead_time_days,
                 "revenue_at_risk": revenue_at_risk,
                 "unit_cost": prod.unit_cost or 0.0,
                 "supplier_name": prod.supplier_name,
-                "recommended_order_qty": (
-                    round(avg_daily * (item.lead_time_days + 5))
-                    if avg_daily > 0 and item.lead_time_days
-                    else max(0, item.reorder_point - item.stock_on_hand)
-                ),
+                "recommended_order_qty": order_qty,
             })
 
-        if item.stock_on_hand > 0 and prod.id not in recent_ids:
-            capital_locked = round(item.stock_on_hand * (prod.unit_cost or 0.0), 2)
+        # No records alone do not establish dead stock. Require a
+        # full observed 30-day window and no positive net sales.
+        if item.stock_on_hand > 0 and len(recent) == 30 and not any(recent):
+            cost = positive_money(prod.unit_cost)
+            capital_locked = round(item.stock_on_hand * cost, 2) if cost is not None else 0.0
             monthly_carrying_cost = round(capital_locked * 0.03, 2)
-            trace = trace_by_sku.get(prod.sku)
-            days_since_last_sale = None
-            if trace and trace.supporting_metrics:
-                raw = trace.supporting_metrics.get("inventory_age") or trace.supporting_metrics.get("days_since_last_sale")
-                if raw:
-                    import re as _re
-                    m = _re.search(r"\d+", str(raw))
-                    if m:
-                        days_since_last_sale = int(m.group(0))
+            positive_days = [i for i, qty in enumerate(history) if qty > 0]
+            days_since_last_sale = len(history) - positive_days[-1] if positive_days else None
 
             dead_stock.append({
                 "sku": prod.sku,
@@ -706,6 +685,7 @@ def get_inventory_alerts(
                 "category": prod.category,
                 "stock_on_hand": item.stock_on_hand,
                 "estimated_value": capital_locked,
+                "unit_cost_known": cost is not None,
                 "monthly_carrying_cost": monthly_carrying_cost,
                 "days_since_last_sale": days_since_last_sale,
             })

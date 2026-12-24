@@ -12,7 +12,7 @@ class ClassificationEngine(BaseEngine):
             sales_series = context.parameters.get("sales_series_override", [])
             context.parameters.get("unit_cost_override", 20.0)
             
-            selling_price = 40.0
+            selling_price = 0.0
             recency_days = 365
             frequency = 0
             monetary_value = 0.0
@@ -21,7 +21,7 @@ class ClassificationEngine(BaseEngine):
             # this in memory and passes it here, sparing a per-SKU query; any other
             # caller that omits the override gets the original query, unchanged.
             if "selling_price_override" in context.parameters:
-                selling_price = context.parameters["selling_price_override"] or 40.0
+                selling_price = context.parameters["selling_price_override"] or 0.0
             elif context.db and context.organization_id:
                 org_id = context.organization_id
                 if isinstance(org_id, str):
@@ -31,7 +31,7 @@ class ClassificationEngine(BaseEngine):
                     Product.sku == context.sku
                 ).first()
                 if product:
-                    selling_price = product.selling_price or 40.0
+                    selling_price = product.selling_price or 0.0
             
             # Recency calculation
             if "recency_override" in context.parameters:
@@ -103,9 +103,9 @@ class ClassificationEngine(BaseEngine):
             else:
                 days_supply = 999.0
 
-            if days_supply >= 180.0 and r_score == 1:
+            if context.stock_on_hand > 0 and len(sales_series) >= 30 and days_supply >= 180.0 and r_score == 1:
                 is_dead_stock = True
-            elif rfm_score <= 5:
+            elif context.stock_on_hand > 0 and len(sales_series) >= 30 and rfm_score <= 5:
                 is_dead_stock = True
 
             reorder_point = context.parameters.get("reorder_point", int(avg_daily_sales * context.lead_time_days * 1.5))
@@ -113,12 +113,12 @@ class ClassificationEngine(BaseEngine):
             if is_dead_stock:
                 inv_class = "DEAD_STOCK"
                 risk_level = "LOW"
+            elif avg_daily_sales > 0 and context.stock_on_hand <= reorder_point:
+                inv_class = "AT_RISK"
+                risk_level = "CRITICAL" if abc_class == "A" else "HIGH"
             elif rfm_score <= 8:
                 inv_class = "SLOW_MOVING"
                 risk_level = "LOW"
-            elif context.stock_on_hand < reorder_point:
-                inv_class = "AT_RISK"
-                risk_level = "CRITICAL" if abc_class == "A" else "HIGH"
             else:
                 inv_class = "HEALTHY"
                 risk_level = "LOW"
