@@ -13,6 +13,8 @@ from app.orchestration.orchestrator import Orchestrator
 from app.agents.executive_orchestrator import ExecutiveOrchestrator
 from app.core.security import get_current_user, get_required_workspace_id, require_workspace_role
 from app.models.profile import Profile
+from app.config import settings
+from app.core.rate_limiter import rate_limit
 
 # Import specialized agents to trigger registration
 
@@ -46,13 +48,16 @@ async def chat_endpoint(
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
     workspace_id: uuid.UUID = Depends(get_required_workspace_id),
-    _role = Depends(require_workspace_role("manager"))
+    _role = Depends(require_workspace_role("manager")),
+    _limit = Depends(rate_limit(requests=15, window_seconds=60))
 ):
     """
     [DEPRECATED] Phase 2 inventory-focused verification endpoint.
     Use POST /executive/chat for production AI COO interactions (Phase 3.1+).
     """
-    logger.info(f"Received verification chat request: '{request.message}'")
+    if settings.is_production:
+        raise HTTPException(status_code=410, detail="Use /api/executive/chat for production analysis.")
+    logger.info("Received verification chat request")
 
     # 1. Capture Event Bus messages
     captured_events = []
