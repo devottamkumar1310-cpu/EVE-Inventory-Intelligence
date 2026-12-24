@@ -127,31 +127,12 @@ def resolve_plan_key(plan_type: Optional[str]) -> str:
 
 
 def plan_for_org(db, org_id) -> PlanEconomics:
-    """
-    Resolves a workspace's plan from the EXISTING Profile.plan_type of its owner.
+    """Use verified subscription/trial entitlements, not a stale profile plan."""
+    from app.core.plans import entitlement_for_workspace
 
-    Deliberately reuses the column that is already there rather than introducing a
-    subscription table: this is a cost guardrail, not billing. If the owner cannot
-    be determined the cheapest plan applies, so an unresolvable workspace can never
-    obtain a larger allowance than a paying entry-level one.
-    """
-    try:
-        from app.models.organization import Membership
-        from app.models.profile import Profile
-
-        row = (
-            db.query(Profile.plan_type)
-            .join(Membership, Membership.user_id == Profile.id)
-            .filter(Membership.organization_id == org_id)
-            .order_by(Membership.role.desc())  # "owner" sorts above "admin"/"member"
-            .first()
-        )
-        plan_type = row[0] if row else None
-    except Exception as exc:  # pragma: no cover - defensive
-        logger.warning("Could not resolve plan for org %s: %s", org_id, exc)
-        plan_type = None
-
-    return PLAN_ECONOMICS[resolve_plan_key(plan_type)]
+    entitlement = entitlement_for_workspace(db, org_id)
+    key = entitlement["plan"].key if entitlement["active"] else DEFAULT_PLAN_KEY
+    return PLAN_ECONOMICS[resolve_plan_key(key)]
 
 
 def daily_cap_for_org(db, org_id) -> float:
