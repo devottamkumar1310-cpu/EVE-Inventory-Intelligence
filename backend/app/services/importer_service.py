@@ -1,5 +1,6 @@
 import logging
 import datetime
+import math
 import pandas as pd
 from typing import List, Dict, Any, Tuple
 from sqlalchemy.orm import Session
@@ -221,8 +222,9 @@ class ImporterService:
         # 2. Duplicate rows validation (check duplicate SKUs in the CSV file itself)
         duplicate_rows_count = 0
         if "sku" in df.columns:
-            duplicates = df.duplicated(subset=["sku"], keep=False)
-            duplicate_rows_count = df.duplicated(subset=["sku"], keep="first").sum()
+            normalized_skus = df["sku"].astype("string").str.strip()
+            duplicates = normalized_skus.duplicated(keep=False)
+            duplicate_rows_count = normalized_skus.duplicated(keep="first").sum()
             
         for index, row in df.iterrows():
             row_num = index + 1
@@ -256,7 +258,9 @@ class ImporterService:
                         errors.append({"row": row_num, "column": alias, "value": None, "message": "Stock level cannot be empty."})
                     else:
                         try:
-                            val = int(stock_val)
+                            val = float(stock_val)
+                            if not math.isfinite(val) or not val.is_integer():
+                                raise ValueError("not a whole number")
                             if val < 0:
                                 errors.append({"row": row_num, "column": alias, "value": str(stock_val), "message": "Stock level cannot be negative."})
                         except (ValueError, TypeError):
@@ -268,18 +272,30 @@ class ImporterService:
                 lt_val = row["lead_time_days"]
                 if not pd.isna(lt_val):
                     try:
-                        val = int(lt_val)
+                        val = float(lt_val)
+                        if not math.isfinite(val) or not val.is_integer():
+                            raise ValueError("not a whole number")
                         if val < 0:
                             errors.append({"row": row_num, "column": "lead_time_days", "value": str(lt_val), "message": "Lead time cannot be negative."})
                     except (ValueError, TypeError):
                         errors.append({"row": row_num, "column": "lead_time_days", "value": str(lt_val), "message": "Lead time must be a valid integer."})
 
+        if "reorder_point" in df.columns:
+            for index, raw in df["reorder_point"].items():
+                if not pd.isna(raw):
+                    try:
+                        value = float(raw)
+                        if not math.isfinite(value) or value < 0 or not value.is_integer():
+                            raise ValueError()
+                    except (TypeError, ValueError):
+                        errors.append({"row": index + 1, "column": "reorder_point", "value": str(raw), "message": "Reorder point must be a nonnegative whole number."})
+
         if errors:
             return {
                 "status": "error",
                 "total_rows": total_rows,
-                "valid_rows": total_rows - len(errors),
-                "invalid_rows": len(errors),
+                "valid_rows": total_rows - len({e["row"] for e in errors}),
+                "invalid_rows": len({e["row"] for e in errors}),
                 "duplicate_rows": int(duplicate_rows_count),
                 "missing_columns": [],
                 "errors": errors
@@ -296,13 +312,13 @@ class ImporterService:
             name = str(row["name"]).strip()
             category = str(row.get("category", "General")).strip()
             
-            stock = 0
+            stock = None
             for alias in ["stock_on_hand", "quantity", "stock"]:
                 if alias in df.columns:
-                    stock = int(row[alias])
+                    stock = int(float(row[alias]))
                     break
                     
-            lead_time = int(row.get("lead_time_days", 14))
+            lead_time = int(float(row["lead_time_days"])) if "lead_time_days" in df.columns and not pd.isna(row["lead_time_days"]) else None
             
             product = products_cache.get(sku)
             if not product:
@@ -312,8 +328,8 @@ class ImporterService:
                     sku=sku,
                     name=name,
                     category=category,
-                    selling_price=50.0,
-                    unit_cost=20.0
+                    selling_price=0.0,
+                    unit_cost=0.0
                 )
                 db.add(product)
                 products_cache[sku] = product
@@ -339,11 +355,13 @@ class ImporterService:
                 db.add(inventory_item)
                 inventory_cache[product.id] = inventory_item
                 
-            inventory_item.stock_on_hand = stock
-            inventory_item.lead_time_days = lead_time
+            if stock is not None:
+                inventory_item.stock_on_hand = stock
+            if lead_time is not None:
+                inventory_item.lead_time_days = lead_time
             if "reorder_point" in df.columns and not pd.isna(row.get("reorder_point")):
-                inventory_item.reorder_point = int(row["reorder_point"])
-            else:
+                inventory_item.reorder_point = int(float(row["reorder_point"]))
+            elif inventory_item.reorder_point is None and stock is not None:
                 inventory_item.reorder_point = max(5, int(stock * 0.1))
             success_count += 1
             
@@ -462,7 +480,9 @@ class ImporterService:
                 errors.append({"row": row_num, "column": qty_col, "value": None, "message": "Quantity cannot be empty."})
             else:
                 try:
-                    val = int(qty_val)
+                    val = float(qty_val)
+                    if not math.isfinite(val) or not val.is_integer():
+                        raise ValueError("not a whole number")
                     if val < 0:
                         errors.append({"row": row_num, "column": qty_col, "value": str(qty_val), "message": "Quantity cannot be negative."})
                 except (ValueError, TypeError):
@@ -475,6 +495,8 @@ class ImporterService:
                     if not pd.isna(p_val):
                         try:
                             val = float(p_val)
+                            if not math.isfinite(val):
+                                raise ValueError("not finite")
                             if val < 0:
                                 errors.append({"row": row_num, "column": alias, "value": str(p_val), "message": "Price cannot be negative."})
                         except (ValueError, TypeError):
@@ -488,6 +510,8 @@ class ImporterService:
                     if not pd.isna(r_val):
                         try:
                             val = float(r_val)
+                            if not math.isfinite(val):
+                                raise ValueError("not finite")
                             if val < 0:
                                 errors.append({"row": row_num, "column": alias, "value": str(r_val), "message": "Revenue cannot be negative."})
                         except (ValueError, TypeError):
@@ -498,8 +522,8 @@ class ImporterService:
             return {
                 "status": "error",
                 "total_rows": total_rows,
-                "valid_rows": total_rows - len(errors),
-                "invalid_rows": len(errors),
+                "valid_rows": total_rows - len({e["row"] for e in errors}),
+                "invalid_rows": len({e["row"] for e in errors}),
                 "duplicate_rows": int(duplicate_rows_count),
                 "missing_columns": [],
                 "errors": errors
@@ -513,7 +537,7 @@ class ImporterService:
         for index, row in df.iterrows():
             sku = str(row["sku"]).strip()
             date_val = parsed_dates[index]
-            quantity = int(row[qty_col])
+            quantity = int(float(row[qty_col]))
             
             product = products_cache.get(sku)
             if not product:
@@ -523,8 +547,8 @@ class ImporterService:
                     sku=sku,
                     name=f"Product {sku}",
                     category="General",
-                    selling_price=50.0,
-                    unit_cost=20.0
+                    selling_price=0.0,
+                    unit_cost=0.0
                 )
                 db.add(product)
                 products_cache[sku] = product
@@ -618,8 +642,9 @@ class ImporterService:
         # Check duplicate rows
         duplicate_rows_count = 0
         if "sku" in df.columns:
-            duplicates = df.duplicated(subset=["sku"], keep=False)
-            duplicate_rows_count = df.duplicated(subset=["sku"], keep="first").sum()
+            normalized_skus = df["sku"].astype("string").str.strip()
+            duplicates = normalized_skus.duplicated(keep=False)
+            duplicate_rows_count = normalized_skus.duplicated(keep="first").sum()
 
         for index, row in df.iterrows():
             row_num = index + 1
@@ -646,6 +671,8 @@ class ImporterService:
             else:
                 try:
                     val = float(c_val)
+                    if not math.isfinite(val):
+                        raise ValueError("not finite")
                     if val < 0:
                         errors.append({"row": row_num, "column": cost_col, "value": str(c_val), "message": "Unit cost cannot be negative."})
                 except (ValueError, TypeError):
@@ -658,6 +685,8 @@ class ImporterService:
                     if not pd.isna(sp_val):
                         try:
                             val = float(sp_val)
+                            if not math.isfinite(val):
+                                raise ValueError("not finite")
                             if val < 0:
                                 errors.append({"row": row_num, "column": alias, "value": str(sp_val), "message": "Selling price cannot be negative."})
                         except (ValueError, TypeError):
@@ -676,8 +705,8 @@ class ImporterService:
             return {
                 "status": "error",
                 "total_rows": total_rows,
-                "valid_rows": total_rows - len(errors),
-                "invalid_rows": len(errors),
+                "valid_rows": total_rows - len({e["row"] for e in errors}),
+                "invalid_rows": len({e["row"] for e in errors}),
                 "duplicate_rows": int(duplicate_rows_count),
                 "missing_columns": [],
                 "errors": errors
@@ -751,6 +780,34 @@ class ImporterService:
             "errors": []
         }
 
+    @staticmethod
+    def validate_master_rows(df):
+        errors = []
+        if "sku" not in df.columns:
+            return [{"row": 0, "column": "sku", "value": None, "message": "Missing SKU column."}]
+        for index, row in df.reset_index(drop=True).iterrows():
+            sku = row.get("sku")
+            if pd.isna(sku) or not str(sku).strip():
+                errors.append({"row": index + 1, "column": "sku", "value": None, "message": "SKU cannot be empty."})
+            for field in ("quantity", "sales_quantity", "unit_cost", "selling_price", "revenue", "lead_time_days", "reorder_point"):
+                raw = row.get(field)
+                if raw is None or pd.isna(raw):
+                    continue
+                try:
+                    value = float(raw)
+                    if not math.isfinite(value) or value < 0 or (field in ("quantity", "sales_quantity", "lead_time_days", "reorder_point") and not value.is_integer()):
+                        raise ValueError()
+                except (ValueError, TypeError):
+                    errors.append({"row": index + 1, "column": field, "value": str(raw), "message": "Invalid nonnegative numeric value."})
+            raw_date = row.get("date")
+            if raw_date is not None and not pd.isna(raw_date):
+                parsed = pd.to_datetime(raw_date, errors="coerce")
+                if pd.isna(parsed) or parsed.date() > datetime.date.today():
+                    errors.append({"row": index + 1, "column": "date", "value": str(raw_date), "message": "Invalid or future sales date."})
+                if "sales_quantity" not in df.columns or pd.isna(row.get("sales_quantity")):
+                    errors.append({"row": index + 1, "column": "sales_quantity", "value": None, "message": "Dated sales require a separate sales_quantity column; stock quantity is not sales."})
+        return errors
+
     @classmethod
     def import_master(cls, db: Session, org_id: Any, df: pd.DataFrame) -> Dict[str, Any]:
         """
@@ -775,6 +832,11 @@ class ImporterService:
                 "errors": [{"row": 0, "column": "headers", "value": None, "message": f"Missing required columns: {missing}"}]
             }
 
+        validation_errors = cls.validate_master_rows(df)
+        if validation_errors:
+            invalid = len({error["row"] for error in validation_errors})
+            return {"status": "error", "total_rows": len(df), "valid_rows": max(0, len(df) - invalid),
+                    "invalid_rows": invalid, "duplicate_rows": 0, "missing_columns": [], "errors": validation_errors}
         total_rows = len(df)
         df = df.reset_index(drop=True)
         
@@ -797,7 +859,7 @@ class ImporterService:
                     id=uuid.uuid4(), organization_id=org_id, sku=sku,
                     name=str(row.get("name", f"Product {sku}")).strip() or f"Product {sku}",
                     category=str(row.get("category", "General")).strip() or "General",
-                    selling_price=50.0, unit_cost=20.0
+                    selling_price=0.0, unit_cost=0.0
                 )
                 db.add(product)
                 db.flush()
@@ -822,21 +884,19 @@ class ImporterService:
                 inventory_cache[product.id] = inventory_item
             
             if "quantity" in df.columns and not pd.isna(row["quantity"]):
-                inventory_item.stock_on_hand = int(row["quantity"])
-                inventory_item.reorder_point = max(5, int(inventory_item.stock_on_hand * 0.1))
+                inventory_item.stock_on_hand = int(float(row["quantity"]))
+                if inventory_item.reorder_point is None:
+                    inventory_item.reorder_point = max(5, int(inventory_item.stock_on_hand * 0.1))
                 
             # Sales Record
-            if "date" in df.columns and ("sales_quantity" in df.columns or "quantity" in df.columns):
+            if "date" in df.columns and "sales_quantity" in df.columns:
                 date_val = row.get("date")
                 if not pd.isna(date_val):
                     try:
-                        if isinstance(date_val, str):
-                            parsed_date = pd.to_datetime(date_val).date()
-                        else:
-                            parsed_date = date_val.date()
+                        parsed_date = pd.to_datetime(date_val).date()
                         
                         sales_qty_col = "sales_quantity" if "sales_quantity" in df.columns else "quantity"
-                        sqty = int(row[sales_qty_col])
+                        sqty = int(float(row[sales_qty_col]))
                         if sqty > 0:
                             rev = sqty * product.selling_price
                             if "revenue" in df.columns and not pd.isna(row["revenue"]):
@@ -847,8 +907,9 @@ class ImporterService:
                                 unit_price=product.selling_price, revenue=rev
                             )
                             sales_to_add.append(sales_record)
-                    except Exception:
-                        pass # Ignore row level sales parsing errors for MVP
+                    except (ValueError, TypeError, AttributeError):
+                        db.rollback()
+                        raise ValueError(f"Invalid sales data on row {index + 1}")
             
             success_count += 1
             
