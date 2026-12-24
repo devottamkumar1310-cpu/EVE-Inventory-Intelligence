@@ -5,7 +5,7 @@ import datetime
 from collections import Counter
 from sqlalchemy.orm import Session
 from app.database import SessionLocal
-from app.services.ai.agent_orchestrator import AgentOrchestrator
+from sqlalchemy import text
 from app.models.organization import Organization
 from app.models.recommendation_trace import RecommendationTrace
 
@@ -91,64 +91,69 @@ class ProactiveAnalysisService:
         db = SessionLocal()
         try:
             ProactiveAnalysisService._update_status(db, org_id, "in_progress", 1)
-            await asyncio.sleep(1.0) # Simulate processing data
-            ProactiveAnalysisService._update_status(db, org_id, "in_progress", 2)
-            
-            # 1. Synthesize the proactive query.
-            # Scoped to inventory because that is what depth="baseline" below
-            # actually analyses — asking about "our business" invited a full
-            # board run and produced findings from agents that never ran.
-            query = (
-                "What is the biggest inventory risk right now and what should I reorder? "
-                "Base your answer on current stock levels, sell-through and dead stock."
-            )
-            
-            ProactiveAnalysisService._update_status(db, org_id, "in_progress", 3)
-            # 2. Invoke standard orchestrator pipeline
-            orchestrator = AgentOrchestrator()
+            # The baseline is intentionally deterministic. Gemini is reserved
+            # for explicit chat/analysis, rather than automatically billed on uploads.
+            # Import lazily to avoid the inventory route's existing service import cycle.
+            from app.routes.inventory import get_inventory_alerts
 
-            # Watermark taken before the run so the summary below reflects what
-            # THIS analysis produced. Counting every trace in the workspace would
-            # report a workspace total and call it "new".
-            # Naive UTC to match RecommendationTrace.created_at's default.
-            run_started_at = datetime.datetime.utcnow()
+            if db.get_bind().dialect.name == "postgresql":
+                db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                           {"key": f"eve-alerts:{org_id}"})
 
-            # depth="baseline" performs lightweight proactive analysis: 0 router calls,
-            # 0 sub-agent LLM calls (deterministic Python inventory computation), and
-            # 1 COO synthesis call. This run is automatic on CSV upload.
-            msg = await orchestrator.orchestrate(
-                db=db,
-                org_id=org_id,
-                question=query,
-                mode="smart",
-                user_id=user_id,
-                developer_mode=False,
-                depth="baseline"
-            )
-
-            if msg and msg.agent_data:
-                from app.services.ai.memory_service import save_recommendation
-                save_recommendation(db, org_id, "EVE COO Baseline", msg.agent_data)
-            
-            ProactiveAnalysisService._update_status(db, org_id, "in_progress", 4)
-            await asyncio.sleep(1.0) # Simulate final trace creation step visualization
-            
-            # Summarize only what this run generated.
-            new_traces = (
-                db.query(RecommendationTrace)
-                .filter(
-                    RecommendationTrace.organization_id == org_id,
-                    RecommendationTrace.created_at >= run_started_at,
-                )
-                .all()
-            )
-            count = len(new_traces)
-
-            # Dominant type decides where the client sends the user next. Ties
-            # break toward whichever type Counter saw first, which is stable
-            # enough for a navigation hint.
-            types = [t.recommendation_type for t in new_traces if t.recommendation_type]
-            primary_type = Counter(types).most_common(1)[0][0] if types else None
+            alerts = get_inventory_alerts(db=db, token_context={"organization_id": org_id})
+            existing = db.query(RecommendationTrace).filter(
+                RecommendationTrace.organization_id == org_id,
+                RecommendationTrace.source_agent == "InventoryRules",
+            ).order_by(RecommendationTrace.created_at.desc()).limit(2000).all()
+            latest = {}
+            for trace in existing:
+                if trace.related_skus:
+                    latest.setdefault((trace.recommendation_type, trace.related_skus[0]), trace)
+            generated_types = []
+            for kind, rows in (("low_stock", alerts.get("low_stock", [])),
+                               ("dead_stock", alerts.get("dead_stock", []))):
+                for row in rows[:100]:
+                    sku = row["sku"]
+                    if kind == "low_stock":
+                        qty = row.get("recommended_order_qty", 0)
+                        if qty <= 0:
+                            continue
+                        metrics = {key: row.get(key) for key in
+                                   ("stock_on_hand", "avg_daily_sales", "lead_time_days", "reorder_point",
+                                    "recommended_order_qty", "revenue_at_risk", "sales_history_days")}
+                        action = f"Review purchasing {qty} units of {sku}."
+                        impact = row.get("revenue_at_risk")
+                        rule = "Net inventory coverage requirement; lead-time exposure is not guaranteed lost sales."
+                        confidence = 0.50 if (row.get("sales_history_days") or 0) >= 30 else 0.25
+                    else:
+                        metrics = {key: row.get(key) for key in
+                                   ("stock_on_hand", "estimated_value", "days_since_last_sale", "unit_cost_known")}
+                        action = f"Review a clearance or transfer scenario for {sku}."
+                        impact = None  # inventory cost is not money recovered
+                        rule = "No positive net sales over an observed 30-day period; check stock and data completeness."
+                        confidence = 0.50
+                    previous = latest.get((kind, sku))
+                    if previous is not None and previous.supporting_metrics == metrics:
+                        continue
+                    trace_id = uuid.uuid4()
+                    db.add(RecommendationTrace(
+                        id=trace_id, organization_id=org_id,
+                        recommendation_id=f"RULE-{trace_id.hex}",
+                        recommendation_type=kind, action=action,
+                        validation_status="SYSTEM_GENERATED", status="Generated",
+                        confidence_score=confidence, source_datasets=["InventoryItem", "SalesRecord", "Product"],
+                        supporting_metrics=metrics, evidence_snapshot=dict(metrics),
+                        reasoning_chain=[rule, "Review before executing. Confidence is a heuristic data-quality score."],
+                        related_skus=[sku], priority="High" if kind == "low_stock" else "Medium",
+                        estimated_financial_impact=impact,
+                        source_agent="InventoryRules", trigger_type="SYSTEM_ALERT",
+                        triggered_by_user_id=user_id, created_from_query=False,
+                        llm_provider=None, llm_model=None,
+                    ))
+                    generated_types.append(kind)
+            db.commit()
+            count = len(generated_types)
+            primary_type = Counter(generated_types).most_common(1)[0][0] if generated_types else None
 
             ProactiveAnalysisService._update_status(
                 db, org_id, "completed", 4, rec_count=count, primary_type=primary_type
@@ -159,6 +164,7 @@ class ProactiveAnalysisService:
             # Raw detail to the log, merchant-readable text to the status the UI
             # renders. str(e) previously went straight to a toast description.
             logger.error(f"[PROACTIVE ANALYSIS] Failed to generate recommendations: {e}", exc_info=True)
+            db.rollback()
             ProactiveAnalysisService._update_status(
                 db, org_id, "failed", 0, error=_friendly_error(e)
             )
