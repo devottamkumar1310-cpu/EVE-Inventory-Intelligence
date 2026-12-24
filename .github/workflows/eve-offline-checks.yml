@@ -1,0 +1,60 @@
+name: EVE offline checks
+on:
+  pull_request:
+    paths:
+      - "backend/**"
+      - "frontend/**"
+      - ".github/workflows/eve-offline-checks.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: eve-offline-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  backend:
+    # Standard public-repository runners only. Do not consume private minutes.
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ENV: testing
+      ENVIRONMENT: testing
+      DATABASE_URL: "sqlite:///:memory:"
+      AI_KILL_SWITCH: "true"
+      GEMINI_API_KEY: ""
+      GEMINI_MOCK_MODE: "true"
+      STRIPE_SECRET_KEY: ""
+      SHOPIFY_API_KEY: ""
+      SHOPIFY_API_SECRET: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r backend/requirements.txt
+      - working-directory: backend
+        shell: bash
+        run: |
+          python -m compileall -q app
+          files=()
+          for f in tests/test_production_guardrails.py tests/test_inventory_math_regressions.py tests/test_shopify_sync_regressions.py tests/test_sales_import_rules.py tests/test_purchase_planning.py tests/test_purchase_planning_db.py; do
+            if [ -f "$f" ]; then files+=("$f"); fi
+          done
+          test "${#files[@]}" -gt 0
+          python -m pytest -q "${files[@]}"
+  frontend:
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - working-directory: frontend
+        run: npm ci --no-audit --no-fund
+      - working-directory: frontend
+        run: npx --no-install tsc --noEmit
+      - working-directory: frontend
+        run: npm test
