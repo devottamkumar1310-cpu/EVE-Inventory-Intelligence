@@ -258,34 +258,43 @@ def claim_webhook_event(db: Session, event_id: str, event_type: str) -> Optional
     duplicates; the DB constraint — not a prior SELECT — is what makes a
     concurrent duplicate delivery resolve to exactly one winner.
     """
-    record = StripeWebhookEvent(
-        stripe_event_id=event_id,
-        event_type=event_type,
-        status="received",
-        received_at=datetime.datetime.utcnow(),
-    )
-    db.add(record)
+    # Savepoint lets a concurrent insert conflict without aborting this outer
+    # transaction. Keep the claim, subscription mutation and final state atomic.
     try:
-        db.commit()
+        with db.begin_nested():
+            record = StripeWebhookEvent(
+                stripe_event_id=event_id, event_type=event_type,
+                status="received", received_at=datetime.datetime.utcnow(),
+            )
+            db.add(record)
+            db.flush()
+        return record
     except IntegrityError:
-        db.rollback()
-        logger.info("Duplicate Stripe webhook event %s ignored.", event_id)
-        return None
-    db.refresh(record)
-    return record
+        record = (
+            db.query(StripeWebhookEvent)
+            .filter(StripeWebhookEvent.stripe_event_id == event_id)
+            .with_for_update()
+            .first()
+        )
+        if record is None:
+            raise
+        if record.status == "processed":
+            logger.info("Duplicate processed Stripe webhook %s ignored.", event_id)
+            return None
+        # Older versions committed 'received' or 'failed' before processing.
+        # Allow a redelivery to retry those records under the row lock.
+        record.status = "received"
+        record.error_message = None
+        return record
 
 
 def close_webhook_event(
     db: Session, record: StripeWebhookEvent, status: str, error: Optional[str] = None
 ) -> None:
-    try:
-        record.status = status
-        record.error_message = error[:500] if error else None
-        record.processed_at = datetime.datetime.utcnow()
-        db.commit()
-    except Exception as exc:  # pragma: no cover - bookkeeping only
-        logger.warning("Failed to close Stripe webhook event: %s", exc)
-        db.rollback()
+    record.status = status
+    record.error_message = error[:500] if error else None
+    record.processed_at = datetime.datetime.utcnow()
+    db.commit()
 
 
 def _resolve_organization_for_customer(
@@ -343,9 +352,13 @@ def _upsert_subscription_from_object(db: Session, sub_obj: Dict[str, Any]) -> bo
     if items:
         price = items[0].get("price") or {}
         price_id = price.get("id", "")
-    plan_key, interval = plan_and_interval_for_price(price_id) if price_id else ("operator", "month")
+    known_price = bool(price_id) and price_id in {p for p in _price_map().values() if p}
+    plan_key, interval = plan_and_interval_for_price(price_id) if known_price else ("operator", "month")
 
-    status = sub_obj.get("status") or "incomplete"
+    # Never grant a paid entitlement for an unknown/missing price ID.
+    status = (sub_obj.get("status") or "incomplete") if known_price else "incomplete"
+    if not known_price:
+        logger.error("Stripe subscription %s has no recognized configured price", sub_obj.get("id"))
     if status not in KNOWN_STATUSES:
         logger.warning("Unrecognised Stripe subscription status %r.", status)
 
@@ -392,7 +405,7 @@ def _upsert_subscription_from_object(db: Session, sub_obj: Dict[str, Any]) -> bo
        # (name, address) and there is no product need to retain that here.
     existing.updated_at = datetime.datetime.utcnow()
 
-    db.commit()
+    db.flush()
     logger.info(
         "Upserted Stripe subscription %s for workspace %s: status=%s plan=%s.",
         sub_obj.get("id"), org_id, status, plan_key,
@@ -442,7 +455,11 @@ def handle_event(db: Session, event: "stripe.Event") -> str:
         return "subscription_created" if applied else "unresolved_workspace"
 
     if event_type in ("customer.subscription.created", "customer.subscription.updated"):
-        applied = _upsert_subscription_from_object(db, data_object)
+        subscription_id = data_object.get("id")
+        if not subscription_id:
+            return "ignored_no_subscription"
+        current = _as_plain_dict(_client().v1.subscriptions.retrieve(subscription_id))
+        applied = _upsert_subscription_from_object(db, current)
         return "subscription_upserted" if applied else "unresolved_workspace"
 
     if event_type == "customer.subscription.deleted":
@@ -456,7 +473,7 @@ def handle_event(db: Session, event: "stripe.Event") -> str:
         sub.status = "canceled"
         sub.canceled_at = datetime.datetime.utcnow()
         sub.updated_at = datetime.datetime.utcnow()
-        db.commit()
+        db.flush()
         logger.info("Stripe subscription %s canceled for workspace %s.", sub.stripe_subscription_id, sub.organization_id)
         return "subscription_canceled"
 
