@@ -51,7 +51,12 @@ class AgentOrchestrator:
 
         if document_id:
             from app.models.document import ProcessedDocument
-            doc = db.query(ProcessedDocument).filter(ProcessedDocument.id == document_id).first()
+            doc = db.query(ProcessedDocument).filter(
+                ProcessedDocument.id == document_id,
+                ProcessedDocument.organization_id == org_id,
+            ).first()
+            if doc is None:
+                raise HTTPException(status_code=404, detail="Document not found.")
             if doc and doc.status == "success":
                 # Create a concise summary of the document context to inject
                 quality_val = doc.quality_assessment.get("quality_score", 100.0) if doc.quality_assessment else 100.0
@@ -249,6 +254,17 @@ class AgentOrchestrator:
                 coo_result.response_timestamp = datetime.datetime.utcnow()
                 coo_result.user_id = str(user_id) if user_id else None
             except Exception as e:
+                from app.config import settings
+                from app.services.gemini_service import GeminiOutageError
+                from app.core.ai_runtime import AIBudgetExceededError
+                if settings.is_production:
+                    if telemetry_token is not None:
+                        clear_telemetry(telemetry_token)
+                        telemetry_token = None
+                    if isinstance(e, HTTPException):
+                        raise
+                    code = e.status_code if isinstance(e, GeminiOutageError) else (402 if isinstance(e, AIBudgetExceededError) else 503)
+                    raise HTTPException(status_code=code, detail="AI analysis is temporarily unavailable.") from e
                 err_str = str(e)
                 error_type = "GENERIC_ERROR"
                 status_code = 500
@@ -538,6 +554,18 @@ class AgentOrchestrator:
         time.time()
         print("STEP A - request received", flush=True)
         
+        if document_id:
+            message = await self.orchestrate(
+                db=db, org_id=org_id, question=question, mode=mode,
+                conversation_id=conversation_id, user_id=user_id, language=language,
+                developer_mode=developer_mode, document_id=document_id,
+            )
+            yield json.dumps({"type": "meta", "conversation_id": str(message.conversation_id),
+                              "title": message.conversation.title}) + "\n"
+            yield json.dumps({"type": "token", "content": message.content}) + "\n"
+            yield json.dumps({"type": "done"}) + "\n"
+            return
+
         # 1. Intent Classifier & Data sufficiency check
         intent = ConversationLayer.classify_intent(question)
         is_static = ConversationLayer.is_static_intent(intent)
@@ -702,6 +730,7 @@ class AgentOrchestrator:
                 coo_result, question, db=db, org_id=org_id
             )
 
+            markdown_content += "\n\n*Rule-based analysis: suggestions and confidence estimates are not independently validated forecasts.*"
             if self.gemini_service.mock_mode and not is_deterministic:
                 markdown_content += "\n\n*Note: EVE is running in local deterministic reasoning mode (AI service offline).*"
 
@@ -732,7 +761,8 @@ class AgentOrchestrator:
         goals = get_memory_context(db, org_id)
 
         inventory_intel = None
-        business_health_score = int(health.get("score", 80))
+        score = health.get("score")
+        business_health_score = int(score) if score is not None else None
         risk_count = 0
         opportunity_count = 0
         revenue_at_risk = 0.0
