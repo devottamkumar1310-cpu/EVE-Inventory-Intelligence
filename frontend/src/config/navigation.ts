@@ -17,19 +17,19 @@ import {
 
 export const NAV_ITEMS = [
   {
-    label: "Business Intelligence",
+    label: "Inventory decisions",
     items: [
       { href: "/dashboard/inventory", label: "Inventory Intelligence", icon: Package },
-      { href: "/dashboard/documents", label: "Document Hub", icon: FileText },
       { href: "/dashboard/traceability", label: "Decision Traceability", icon: Sparkles },
       { href: "/dashboard/eve", label: "EVE AI", icon: Brain, isAI: true },
+      { href: "/dashboard/finance", label: "Finance", icon: DollarSign },
+      { href: "/dashboard/documents", label: "Document Hub", icon: FileText },
     ],
   },
   {
-    label: "Operations & Execution",
+    label: "Workspace tools",
     items: [
       { href: "/dashboard", label: "Operations Dashboard", icon: LayoutDashboard, exact: true },
-      { href: "/dashboard/finance", label: "Finance", icon: DollarSign },
       { href: "/dashboard/clients", label: "Clients", icon: Users },
       { href: "/dashboard/projects", label: "Projects", icon: Briefcase },
       { href: "/dashboard/tasks", label: "Tasks", icon: CheckSquare },
