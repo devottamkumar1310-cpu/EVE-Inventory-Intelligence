@@ -30,6 +30,7 @@ from app.models.shopify import (
     ShopifyWebhookEvent,
 )
 from app.services.shopify.oauth_service import backend_public_url
+from app.services.shopify.sync_rules import utc_order_date
 from app.services.shopify.sync_service import ShopifySyncService, build_client
 
 logger = logging.getLogger("eve.services.shopify.webhook_service")
@@ -166,8 +167,22 @@ class ShopifyWebhookService:
             db.commit()
         except IntegrityError:
             db.rollback()
-            logger.info("Duplicate Shopify webhook %s ignored.", webhook_id)
-            return None
+            existing = db.query(ShopifyWebhookEvent).filter(
+                ShopifyWebhookEvent.webhook_id == webhook_id
+            ).with_for_update().one()
+            if existing.status != "failed":
+                db.rollback()
+                return None
+            # Retry a previously failed delivery, preserving the unique claim.
+            if existing.shop_domain != shop_domain or existing.topic != topic:
+                db.rollback()
+                return None
+            existing.status = "received"
+            existing.error_message = None
+            existing.processed_at = None
+            db.commit()
+            db.refresh(existing)
+            return existing
         db.refresh(event)
         return event
 
@@ -216,6 +231,7 @@ class ShopifyWebhookService:
                     db.query(ShopifyProductMapping)
                     .filter(
                         ShopifyProductMapping.organization_id == connection.organization_id,
+                        ShopifyProductMapping.connection_id == connection.id,
                         ShopifyProductMapping.shopify_product_id == product_id,
                     )
                     .delete(synchronize_session=False)
@@ -225,7 +241,7 @@ class ShopifyWebhookService:
             return "product_unmapped"
 
         if topic == "inventory_levels/update":
-            return cls._handle_inventory_level(db, connection, payload)
+            return await cls._handle_inventory_level(db, connection, payload)
 
         if topic in ("orders/create", "orders/updated"):
             return await cls._handle_order(db, connection, payload)
@@ -288,12 +304,13 @@ class ShopifyWebhookService:
                 connection.shop_domain,
                 exc,
             )
-            return "deferred_to_sync"
+            raise RuntimeError("Order day refresh failed; retry required.") from exc
 
-        if not day_orders:
-            # Shopify reported no orders for the day. Trust the webhook's own
-            # payload only to the extent of the order it carried.
-            day_orders = [payload]
+        day_orders = [order for order in day_orders if utc_order_date(order.get("created_at")) == order_date]
+        # Empty snapshot or a missing triggering order can mean the read
+        # replica has not caught up. Do not overwrite with partial evidence.
+        if not day_orders or not any(str(order.get("id")) == str(payload.get("id")) for order in day_orders):
+            raise RuntimeError("Order not yet visible in full-day snapshot; retry required.")
 
         _, written = ShopifySyncService.upsert_orders(db, connection, day_orders)
         return f"order_day_restated:{written}"
@@ -301,68 +318,27 @@ class ShopifyWebhookService:
     @staticmethod
     def _order_date(payload: Dict[str, Any]):
         """Extracts the order's calendar date (UTC). None when unparseable."""
-        raw = payload.get("created_at") or ""
-        if not raw:
-            return None
-        try:
-            return datetime.datetime.fromisoformat(
-                str(raw).replace("Z", "+00:00")
-            ).date()
-        except (ValueError, AttributeError):
-            return None
+        return utc_order_date(payload.get("created_at"))
 
     @staticmethod
-    def _handle_inventory_level(
-        db: Session, connection: ShopifyConnection, payload: Dict[str, Any]
-    ) -> str:
-        """
-        Applies a single-location stock change.
-
-        Shopify's inventory_levels/update payload carries one location's figure.
-        EVE stores one total per product, so when a product is stocked at several
-        locations the other locations' figures are not in this payload — writing
-        this number alone would understate stock. In that case the product's levels
-        are re-read in full during the next sync/reconcile instead of being
-        overwritten with a partial number.
-        """
-        inventory_item_id = str(payload.get("inventory_item_id", ""))
-        available = payload.get("available")
-        if not inventory_item_id or available is None:
+    async def _handle_inventory_level(db: Session, connection: ShopifyConnection, payload: Dict[str, Any]) -> str:
+        """Refresh all warehouse levels rather than replacing the total with one location."""
+        inventory_item_id = str(payload.get("inventory_item_id") or "")
+        if not inventory_item_id:
             return "ignored"
-
-        mapping = (
-            db.query(ShopifyProductMapping)
-            .filter(
-                ShopifyProductMapping.organization_id == connection.organization_id,
-                ShopifyProductMapping.shopify_inventory_item_id == inventory_item_id,
-            )
-            .first()
-        )
+        mapping = db.query(ShopifyProductMapping).filter(
+            ShopifyProductMapping.organization_id == connection.organization_id,
+            ShopifyProductMapping.connection_id == connection.id,
+            ShopifyProductMapping.shopify_inventory_item_id == inventory_item_id,
+        ).first()
         if not mapping:
             return "unmapped"
-
-        item = (
-            db.query(InventoryItem)
-            .filter(
-                InventoryItem.organization_id == connection.organization_id,
-                InventoryItem.product_id == mapping.product_id,
-            )
-            .first()
-        )
-        if not item:
-            item = InventoryItem(
-                id=uuid.uuid4(),
-                organization_id=connection.organization_id,
-                product_id=mapping.product_id,
-                lead_time_days=14,
-            )
-            db.add(item)
-
-        item.stock_on_hand = max(0, int(available))
-        if not item.reorder_point:
-            item.reorder_point = max(5, int(item.stock_on_hand * 0.1))
-        db.commit()
-        return "inventory_updated"
+        client = build_client(connection)
+        levels = await client.get_inventory_levels([inventory_item_id])
+        if not levels:
+            raise RuntimeError("Inventory snapshot unavailable; retry required.")
+        written = ShopifySyncService.upsert_inventory_levels(db, connection, levels)
+        return "inventory_updated" if written else "inventory_untracked"
 
     @staticmethod
     def resolve_connection(
