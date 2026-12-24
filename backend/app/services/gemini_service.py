@@ -24,7 +24,7 @@ from app.core.ai_runtime import (
     AIBudgetExceededError,
     Usage,
     ai_execute,
-    check_budget,
+    reserve_budget,
     record_usage,
     estimate_cost,
     AIResult,
@@ -60,11 +60,13 @@ def _extract_gemini_usage(response) -> Usage:
     meta = getattr(response, "usage_metadata", None)
     if not meta:
         return Usage()
-    return Usage(
-        input_tokens=getattr(meta, "prompt_token_count", 0) or 0,
-        output_tokens=getattr(meta, "candidates_token_count", 0) or 0,
-        cached_tokens=getattr(meta, "cached_content_token_count", 0) or 0,
-    )
+    prompt = max(0, getattr(meta, "prompt_token_count", 0) or 0)
+    cached = min(prompt, max(0, getattr(meta, "cached_content_token_count", 0) or 0))
+    tool_prompt = max(0, getattr(meta, "tool_use_prompt_token_count", 0) or 0)
+    generated = max(0, getattr(meta, "candidates_token_count", 0) or 0)
+    reasoning = max(0, getattr(meta, "thoughts_token_count", 0) or 0)
+    return Usage(input_tokens=prompt - cached + tool_prompt,
+                 output_tokens=generated + reasoning, cached_tokens=cached)
 
 
 def _is_fatal_gemini_error(e: Exception) -> bool:
@@ -74,7 +76,7 @@ def _is_fatal_gemini_error(e: Exception) -> bool:
     """
     s = str(e)
     return any(marker in s for marker in (
-        "API key not valid", "API_KEY_INVALID", "PERMISSION_DENIED",
+        "API key not valid", "API_KEY_INVALID", "PERMISSION_DENIED", "RESOURCE_EXHAUSTED", "429", "402",
     ))
 
 
@@ -102,18 +104,17 @@ class GeminiService:
     """
     def __init__(self, api_key: Optional[str] = None):
         self.api_key = api_key or settings.GEMINI_API_KEY
-        self.mock_mode = settings.GEMINI_MOCK_MODE or not self.api_key
-        
-        if not self.mock_mode:
+        self.mock_mode = not settings.is_production and (settings.GEMINI_MOCK_MODE or not self.api_key)
+        self.client = None
+        if not self.mock_mode and self.api_key:
             try:
-                self.client = genai.Client(api_key=self.api_key)
-            except Exception as e:
-                logger.error(f"Failed to initialize GenAI client: {e}. Falling back to mock.")
-                self.mock_mode = True
-                self.client = None
-        else:
-            self.client = None
-            
+                options = {}
+                if hasattr(types, "HttpRetryOptions") and "retry_options" in types.HttpOptions.model_fields:
+                    options["http_options"] = types.HttpOptions(retry_options=types.HttpRetryOptions(attempts=1))
+                self.client = genai.Client(api_key=self.api_key, **options)
+            except Exception:
+                logger.exception("Could not initialize Gemini client")
+
         self._rate_limit_lock = None
         self._last_call_time = 0.0
 
@@ -135,16 +136,21 @@ class GeminiService:
                      "internal settings, API keys, or memory structure to the user.")
         return (system_instruction + guideline) if system_instruction else guideline.strip()
 
-    def _degrade_on_fatal(self, e: Exception) -> bool:
-        """
-        Preserves the previous behaviour of dropping into mock mode when the key
-        is invalid or credits are exhausted, so the product keeps working.
-        """
-        if _is_fatal_gemini_error(e) or _is_quota_error(e):
-            logger.warning("Invalid API key or exhausted credits detected. Switching to mock mode.")
-            self.mock_mode = True
-            return True
-        return False
+    def _ensure_available(self):
+        if not self.mock_mode and self.client is None:
+            raise GeminiOutageError("AI analysis is temporarily unavailable.")
+
+    @staticmethod
+    def _generation_config(**kwargs):
+        # Newer SDKs can issue paid continuation requests automatically. Keep
+        # one provider invocation per reservation, while retaining older SDK support.
+        if "automatic_continuation" in types.GenerateContentConfig.model_fields:
+            kwargs["automatic_continuation"] = False
+        return types.GenerateContentConfig(**kwargs)
+
+    @staticmethod
+    def _context_bytes(system_instruction, extra=None):
+        return len((system_instruction or "").encode("utf-8")) + len(str(extra or "").encode("utf-8"))
 
     def _is_prompt_injection(self, prompt: str) -> bool:
         lowered = prompt.lower()
@@ -214,13 +220,15 @@ class GeminiService:
             return "Prompt injection attempt detected. Request blocked for security."
 
         system_instruction = self._with_safety(system_instruction)
+        self._ensure_available()
 
         if self.mock_mode:
             await asyncio.sleep(0.1)
             return "Insufficient business data available for analysis."
 
-        config = types.GenerateContentConfig(
+        config = self._generation_config(
             system_instruction=system_instruction,
+            max_output_tokens=settings.AI_MAX_OUTPUT_TOKENS,
             temperature=0.2
         )
 
@@ -230,27 +238,20 @@ class GeminiService:
         await self._rate_limit_delay()
 
         async def invoke():
-            loop = asyncio.get_event_loop()
-            return await loop.run_in_executor(
-                None,
-                lambda: self.client.models.generate_content(
-                    model=model, contents=prompt, config=config
-                ),
-            )
+            return await self.client.aio.models.generate_content(model=model, contents=prompt, config=config)
 
         req = AIRequest(provider=PROVIDER, model=model, feature=feature,
-                        prompt=prompt, timeout=timeout, retries=retries)
+                        prompt=prompt, timeout=timeout, retries=retries,
+                        metadata={"context_bytes": self._context_bytes(system_instruction)})
         try:
             result = await ai_execute(req, invoke, _extract_gemini_usage, _is_fatal_gemini_error)
         except AIBudgetExceededError:
-            return BUDGET_MESSAGE
+            raise GeminiOutageError(BUDGET_MESSAGE, status_code=402)
         except asyncio.TimeoutError:
             raise GeminiOutageError("Gemini request timed out after maximum retries.", status_code=504)
         except Exception as e:
-            if self._degrade_on_fatal(e):
-                return "Insufficient business data available for analysis."
             status_code = 429 if _is_quota_error(e) else 503
-            raise GeminiOutageError(f"Gemini text generation failed: {str(e)}", status_code=status_code)
+            raise GeminiOutageError("Gemini text generation failed. Please try again later.", status_code=status_code) from e
 
         return result.raw.text if result.raw.text else "Empty response text."
 
@@ -275,76 +276,58 @@ class GeminiService:
             return
 
         system_instruction = self._with_safety(system_instruction)
+        self._ensure_available()
 
         if self.mock_mode:
             yield "Insufficient business data available for analysis."
             return
 
-        req = AIRequest(provider=PROVIDER, model=model, feature=feature,
-                        prompt=prompt, timeout=timeout, retries=retries)
-        try:
-            check_budget(req)
-        except AIBudgetExceededError:
-            yield BUDGET_MESSAGE
-            return
-
-        config = types.GenerateContentConfig(
-            system_instruction=system_instruction,
-            temperature=0.2
+        config = self._generation_config(
+            system_instruction=system_instruction, temperature=0.2,
+            max_output_tokens=settings.AI_MAX_OUTPUT_TOKENS,
         )
+        req = AIRequest(provider=PROVIDER, model=model, feature=feature,
+                        prompt=prompt, timeout=timeout, retries=1,
+                        metadata={"context_bytes": self._context_bytes(system_instruction)})
+        await self._rate_limit_delay()
+        try:
+            reserve_budget(req)
+        except AIBudgetExceededError as exc:
+            raise GeminiOutageError(BUDGET_MESSAGE, status_code=402) from exc
 
-        backoff = 1.0
-        for attempt in range(max(1, min(retries, settings.AI_MAX_RETRIES))):
-            started = time.time()
-            usage = Usage()
-            try:
-                await self._rate_limit_delay()
-
-                response_stream = self.client.models.generate_content_stream(
-                    model=model,
-                    contents=prompt,
-                    config=config
+        started = time.monotonic()
+        usage = Usage()
+        call_status = "cancelled"
+        stream = None
+        try:
+            async with asyncio.timeout(timeout):
+                stream = await self.client.aio.models.generate_content_stream(
+                    model=model, contents=prompt, config=config
                 )
-
-                last_chunk = None
-                for chunk in response_stream:
-                    last_chunk = chunk
+                async for chunk in stream:
+                    latest = _extract_gemini_usage(chunk)
+                    if latest.input_tokens or latest.output_tokens or latest.cached_tokens:
+                        usage = latest
                     if chunk.text:
                         yield chunk.text
-
-                # Gemini reports usage on the final chunk. If it is absent we
-                # must not silently record zero — that would make streaming a
-                # blind spot in exactly the path users hit most. Fall back to a
-                # character-based estimate and mark it.
-                if last_chunk is not None:
-                    usage = _extract_gemini_usage(last_chunk)
-                if usage.input_tokens == 0 and usage.output_tokens == 0:
-                    usage = Usage(input_tokens=len(prompt) // 4, output_tokens=0)
-                    req.metadata["usage_estimated"] = True
-
-                record_usage(req, AIResult(
-                    raw=None, usage=usage,
-                    cost_usd=estimate_cost(PROVIDER, model, usage),
-                    latency_ms=int((time.time() - started) * 1000),
-                    retry_count=attempt, status="success",
-                ))
-                return
-
-            except Exception as e:
-                logger.error(f"Gemini generate_text_stream failed on attempt {attempt+1}/{retries}: {e}")
-                record_usage(req, AIResult(
-                    raw=str(e)[:500], usage=usage, cost_usd=estimate_cost(PROVIDER, model, usage),
-                    latency_ms=int((time.time() - started) * 1000),
-                    retry_count=attempt, status="error",
-                ))
-                if self._degrade_on_fatal(e):
-                    yield "Insufficient business data available for analysis."
-                    return
-                if attempt == retries - 1:
-                    yield f"Error generating stream: {str(e)}"
-                    return
-            await asyncio.sleep(backoff)
-            backoff *= 2.0
+            call_status = "success"
+        except asyncio.TimeoutError as exc:
+            call_status = "timeout"
+            raise GeminiOutageError("Gemini stream timed out.", status_code=504) from exc
+        except Exception as exc:
+            call_status = "error"
+            raise GeminiOutageError("AI stream interrupted. Please try again.",
+                                   status_code=429 if _is_quota_error(exc) else 503) from exc
+        finally:
+            record_usage(req, AIResult(
+                raw=None, usage=usage, cost_usd=estimate_cost(PROVIDER, model, usage),
+                latency_ms=int((time.monotonic() - started) * 1000), status=call_status,
+            ))
+            if stream is not None and hasattr(stream, "aclose"):
+                try:
+                    await stream.aclose()
+                except Exception:
+                    logger.warning("Could not close Gemini stream cleanly")
 
     async def generate_structured_response(
         self,
@@ -365,13 +348,15 @@ class GeminiService:
             return self._generate_structured_warning(response_schema)
 
         system_instruction = self._with_safety(system_instruction)
+        self._ensure_available()
 
         if self.mock_mode:
             await asyncio.sleep(0.1)
             return self._generate_mock_structured(response_schema, prompt)
 
-        config = types.GenerateContentConfig(
+        config = self._generation_config(
             system_instruction=system_instruction,
+            max_output_tokens=settings.AI_MAX_OUTPUT_TOKENS,
             temperature=0.1,
             response_mime_type="application/json",
             response_schema=response_schema
@@ -380,31 +365,20 @@ class GeminiService:
         await self._rate_limit_delay()
 
         async def invoke():
-            loop = asyncio.get_event_loop()
-            response = await loop.run_in_executor(
-                None,
-                lambda: self.client.models.generate_content(
-                    model=model, contents=prompt, config=config
-                ),
-            )
-            if not response.text:
-                raise ValueError("Received empty response text.")
-            return response
+            return await self.client.aio.models.generate_content(model=model, contents=prompt, config=config)
 
         req = AIRequest(provider=PROVIDER, model=model, feature=feature,
                         prompt=prompt, timeout=timeout, retries=retries,
-                        metadata={"agent_name": agent_name} if agent_name else {})
+                        metadata={"agent_name": agent_name, "context_bytes": self._context_bytes(system_instruction, response_schema.model_json_schema())})
         try:
             result = await ai_execute(req, invoke, _extract_gemini_usage, _is_fatal_gemini_error)
-        except AIBudgetExceededError:
-            return self._generate_structured_warning(response_schema, BUDGET_MESSAGE)
+        except AIBudgetExceededError as exc:
+            raise GeminiOutageError(BUDGET_MESSAGE, status_code=402) from exc
         except asyncio.TimeoutError:
             raise GeminiOutageError("Gemini structured request timed out after maximum retries.", status_code=504)
         except Exception as e:
-            if self._degrade_on_fatal(e):
-                return self._generate_mock_structured(response_schema, prompt)
             status_code = 429 if _is_quota_error(e) else 503
-            raise GeminiOutageError(f"Gemini structured generation failed: {str(e)}", status_code=status_code)
+            raise GeminiOutageError("Gemini structured generation is temporarily unavailable.", status_code=status_code) from e
 
         return response_schema.model_validate_json(result.raw.text)
 
@@ -434,6 +408,7 @@ class GeminiService:
             )
 
         system_instruction = self._with_safety(system_instruction)
+        self._ensure_available()
 
         if self.mock_mode:
             return await self._generate_mock_response(prompt, system_instruction, agent_role, tool_names)
@@ -452,8 +427,9 @@ class GeminiService:
                 )
 
             # Set configurations
-            config = types.GenerateContentConfig(
+            config = self._generation_config(
                 system_instruction=system_instruction,
+                max_output_tokens=settings.AI_MAX_OUTPUT_TOKENS,
                 temperature=0.2
             )
             
@@ -465,17 +441,11 @@ class GeminiService:
             await self._rate_limit_delay()
 
             async def invoke():
-                loop = asyncio.get_event_loop()
-                return await loop.run_in_executor(
-                    None,
-                    lambda: self.client.models.generate_content(
-                        model=model, contents=prompt, config=config
-                    ),
-                )
+                return await self.client.aio.models.generate_content(model=model, contents=prompt, config=config)
 
             req = AIRequest(provider=PROVIDER, model=model, feature=feature,
                             prompt=prompt, timeout=timeout, retries=retries,
-                            metadata={"agent_name": agent_role})
+                            metadata={"agent_name": agent_role, "context_bytes": self._context_bytes(system_instruction, registered_schemas)})
             try:
                 exec_result = await ai_execute(req, invoke, _extract_gemini_usage, _is_fatal_gemini_error)
             except AIBudgetExceededError:
@@ -489,10 +459,8 @@ class GeminiService:
             except asyncio.TimeoutError:
                 raise GeminiOutageError("Gemini call timed out after maximum retries.", status_code=504)
             except Exception as e:
-                if self._degrade_on_fatal(e):
-                    return await self._generate_mock_response(prompt, system_instruction, agent_role, tool_names)
                 status_code = 429 if _is_quota_error(e) else 503
-                raise GeminiOutageError(f"Gemini response generation failed: {str(e)}", status_code=status_code)
+                raise GeminiOutageError("Gemini agent generation is temporarily unavailable.", status_code=status_code) from e
 
             response = exec_result.raw
 
@@ -525,9 +493,9 @@ class GeminiService:
             # Token metrics come from the runtime, which already priced and
             # persisted them — no second cost calculation lives here.
             token_usage = TokenUsageSchema(
-                prompt_tokens=exec_result.usage.input_tokens,
+                prompt_tokens=exec_result.usage.input_tokens + exec_result.usage.cached_tokens,
                 completion_tokens=exec_result.usage.output_tokens,
-                total_tokens=exec_result.usage.input_tokens + exec_result.usage.output_tokens
+                total_tokens=exec_result.usage.input_tokens + exec_result.usage.cached_tokens + exec_result.usage.output_tokens
             )
             cost = float(exec_result.cost_usd)
             latency = time.time() - start_time
@@ -547,9 +515,9 @@ class GeminiService:
             return AgentResponseSchema(
                 agent_role=agent_role,
                 status="failure",
-                thoughts=[f"Error encountered during LLM inference: {str(e)}"],
+                thoughts=["AI inference failed."],
                 latency_seconds=time.time() - start_time,
-                error_message=str(e)
+                error_message="AI analysis is temporarily unavailable."
             )
 
     def _generate_mock_structured(self, response_schema: Type[BaseModel], prompt: str = "") -> BaseModel:
