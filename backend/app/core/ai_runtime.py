@@ -20,11 +20,13 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
+import threading
 import logging
 import time
 import uuid
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, ROUND_UP
 from typing import Any, Awaitable, Callable, Optional, Tuple
 
 from app.config import settings
@@ -112,7 +114,7 @@ class AIResult:
 def estimate_cost(provider: str, model: str, usage: Usage) -> Decimal:
     """Cost in USD for a completed call, computed at write time."""
     key = (provider, model)
-    price = PRICING.get(key)
+    price = (PRICING_2027.get(key) if datetime.datetime.now(datetime.timezone.utc).date() >= datetime.date(2027, 1, 1) else None) or PRICING.get(key)
     if price is None:
         logger.warning(
             f"No pricing for {provider}/{model} — charging fallback rate. "
@@ -122,8 +124,7 @@ def estimate_cost(provider: str, model: str, usage: Usage) -> Decimal:
 
     input_rate, output_rate, cached_rate = price
     million = Decimal("1000000")
-    # Cached tokens are billed at the cheaper rate and are a subset of nothing —
-    # providers report them separately from input_tokens.
+    # Usage.input_tokens excludes cached tokens; the Gemini adapter normalizes this.
     return (
         (Decimal(usage.input_tokens) * input_rate / million)
         + (Decimal(usage.output_tokens) * output_rate / million)
@@ -141,89 +142,111 @@ def _today_start():
     return now.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
-def _is_missing_table_error(e: Exception) -> bool:
-    """
-    Distinguishes 'the usage table does not exist yet' from 'the database is
-    unreachable'. These look similar but mean opposite things: a missing table
-    means no usage has been recorded (spend really is zero), whereas an
-    unreachable database means spend is genuinely unknown.
-    """
-    msg = str(e).lower()
-    return (
-        "no such table" in msg              # SQLite
-        or "undefinedtable" in msg          # psycopg
-        or "does not exist" in msg          # Postgres "relation ... does not exist"
-        or "doesn't exist" in msg           # MySQL
-    )
+_local_budget_lock = threading.Lock()
+_BUDGET_LOCK_ID = 742650381  # stable PostgreSQL transaction advisory lock
+
+
+def _month_start():
+    return _today_start().replace(day=1)
 
 
 def get_global_daily_spend() -> Optional[Decimal]:
-    """
-    Total spend across all organizations since UTC midnight.
-
-    Returns None if spend cannot be determined — the caller treats that as a
-    reason to BLOCK (fail closed), because an unknown spend is exactly the
-    situation the cap exists to protect against.
-
-    Exception: a missing table returns Decimal(0), not None. On a first deploy
-    the table is created by init_db() at startup, and failing closed there
-    would block every AI call across the whole product because of a table that
-    is empty by definition.
-    """
+    """Includes pending/uncertain reservations; unknown spend is never zero."""
     try:
         from app.database import SessionLocal
         from app.models.ai_usage import AIUsageLog
         from sqlalchemy import func
-
-        db = SessionLocal()
-        try:
+        with SessionLocal() as db:
             total = db.query(func.coalesce(func.sum(AIUsageLog.cost_usd), 0)).filter(
                 AIUsageLog.created_at >= _today_start()
             ).scalar()
             return Decimal(str(total or 0))
-        finally:
-            db.close()
-    except Exception as e:
-        if _is_missing_table_error(e):
-            logger.warning(
-                "ai_usage_logs is not present yet — treating today's spend as $0. "
-                "It is created by init_db() at startup."
-            )
-            return Decimal("0")
-        logger.error(f"Could not determine daily AI spend: {e}")
+    except Exception:
+        logger.exception("Could not determine daily AI spend")
         return None
 
 
 def check_budget(req: AIRequest) -> None:
-    """
-    Pre-flight gate. Raises AIBudgetExceededError to refuse the call.
+    """Compatibility read-only preflight. Provider calls must use reserve_budget."""
+    if settings.AI_KILL_SWITCH:
+        raise AIBudgetExceededError("AI processing is currently disabled.", reason="kill_switch")
+    spend = get_global_daily_spend()
+    cap = Decimal(str(settings.AI_DAILY_CAP_USD))
+    if spend is None or (cap > 0 and spend >= cap):
+        raise AIBudgetExceededError("AI processing is paused while usage is verified.", reason="daily_cap")
 
-    Split out from ai_execute so streaming responses — which cannot be wrapped
-    by a single invoke() — can still be gated.
+
+def reservation_cost(req: AIRequest) -> Decimal:
+    # UTF-8 bytes are a deliberately conservative token estimate for text.
+    # The adapter adds system instructions and tool/schema declarations. Allow
+    # extra framing and reasoning headroom; actual provider bills can differ.
+    input_estimate = len(req.prompt.encode("utf-8")) + int(req.metadata.get("context_bytes", 0)) + 1024
+    output_estimate = settings.AI_MAX_OUTPUT_TOKENS * 2
+    estimate = estimate_cost(req.provider, req.model, Usage(input_estimate, output_estimate))
+    return max(estimate, Decimal(str(settings.AI_MIN_CALL_RESERVATION_USD))).quantize(
+        Decimal("0.000001"), rounding=ROUND_UP
+    )
+
+
+def reserve_budget(req: AIRequest) -> None:
+    """Atomically reserve estimated spend across workers before provider I/O.
+
+    Uses an existing AIUsageLog row, so deployment needs no new table. A crash
+    leaves its reservation charged for the day/month rather than allowing free
+    retries. SQLite is supported only for single-process local testing.
     """
     if settings.AI_KILL_SWITCH:
-        logger.critical(f"AI kill switch is ON — refusing {req.feature} ({req.provider}/{req.model})")
         _record_blocked(req, "blocked_kill")
         raise AIBudgetExceededError("AI processing is currently disabled.", reason="kill_switch")
+    try:
+        from app.database import SessionLocal
+        from app.models.ai_usage import AIUsageLog
+        from app.core.telemetry import get_telemetry
+        from app.core.ai_budget import daily_cap_for_org
+        from sqlalchemy import func, text
 
-    cap = Decimal(str(settings.AI_DAILY_CAP_USD))
-    if cap <= 0:
-        return  # cap disabled deliberately
+        ctx = get_telemetry()
+        org_id = ctx.get("organization_id")
+        amount = reservation_cost(req)
+        with _local_budget_lock, SessionLocal() as db:
+            dialect = db.get_bind().dialect.name
+            if dialect == "postgresql":
+                db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _BUDGET_LOCK_ID})
+            elif settings.is_production or dialect != "sqlite":
+                raise RuntimeError("AI budget requires PostgreSQL in production")
 
-    spend = get_global_daily_spend()
-    if spend is None:
-        # Fail CLOSED. We would rather degrade than risk an unbounded bill.
+            def spent_since(start, org=None):
+                query = db.query(func.coalesce(func.sum(AIUsageLog.cost_usd), 0)).filter(
+                    AIUsageLog.created_at >= start
+                )
+                if org is not None:
+                    query = query.filter(AIUsageLog.organization_id == org)
+                return Decimal(str(query.scalar() or 0))
+
+            limits = [
+                (Decimal(str(settings.AI_DAILY_CAP_USD)), _today_start(), None),
+                (Decimal(str(settings.AI_MONTHLY_CAP_USD)), _month_start(), None),
+            ]
+            if org_id is not None:
+                limits.append((Decimal(str(daily_cap_for_org(db, org_id))), _today_start(), org_id))
+            for cap, start, org in limits:
+                if cap > 0 and spent_since(start, org) + amount > cap:
+                    raise AIBudgetExceededError("AI usage limit reached. Try again later.", reason="budget_cap")
+
+            row_id = uuid.uuid4()
+            db.add(AIUsageLog(
+                id=row_id, organization_id=org_id, user_id=ctx.get("user_id"),
+                feature=req.feature, provider=req.provider, model=req.model,
+                cost_usd=amount, status="reserved", request_id=req.request_id,
+            ))
+            db.commit()
+            req.metadata["_reservation_id"] = row_id
+    except AIBudgetExceededError:
         _record_blocked(req, "blocked_quota")
-        raise AIBudgetExceededError(
-            "AI processing is paused while usage is verified.", reason="daily_cap"
-        )
-
-    if spend >= cap:
-        logger.critical(f"Daily AI cap reached: ${spend} >= ${cap}. Refusing {req.feature}.")
-        _record_blocked(req, "blocked_quota")
-        raise AIBudgetExceededError(
-            "Today's AI budget has been reached. Analysis resumes tomorrow.", reason="daily_cap"
-        )
+        raise
+    except Exception as exc:
+        logger.exception("AI budget reservation failed")
+        raise AIBudgetExceededError("AI processing is paused while usage is verified.", reason="budget_unavailable") from exc
 
 
 def _record_blocked(req: AIRequest, status: str) -> None:
@@ -241,7 +264,8 @@ def _record_blocked(req: AIRequest, status: str) -> None:
 
 def record_usage(req: AIRequest, result: AIResult) -> None:
     """
-    Persist one row. Fails OPEN: a logging failure must never break the product.
+    Settle a reserved row, or append non-provider telemetry. If settlement fails,
+    the existing reservation remains charged conservatively.
     Scope (org/user) is read from the existing telemetry ContextVar, so callers
     do not thread organization_id through their signatures.
     """
@@ -257,23 +281,35 @@ def record_usage(req: AIRequest, result: AIResult) -> None:
 
         db = SessionLocal()
         try:
-            db.add(AIUsageLog(
-                organization_id=org_id,
-                user_id=user_id,
-                feature=feature,
-                provider=req.provider,
-                model=req.model,
-                input_tokens=result.usage.input_tokens,
-                output_tokens=result.usage.output_tokens,
-                cached_tokens=result.usage.cached_tokens,
-                latency_ms=result.latency_ms,
-                cost_usd=result.cost_usd,
-                status=result.status,
-                error_code=(result.raw if isinstance(result.raw, str) and result.status != "success" else None),
-                request_id=req.request_id,
-                retry_count=result.retry_count,
-                cache_hit=result.cache_hit,
-            ))
+            reservation_id = req.metadata.pop("_reservation_id", None)
+            row = db.get(AIUsageLog, reservation_id) if reservation_id else None
+            if reservation_id and row is None:
+                raise RuntimeError("AI reservation missing during settlement")
+            cost = result.cost_usd
+            status = result.status
+            # For failed/cancelled calls or missing usage, billing is uncertain.
+            # Retain the reserved amount instead of reporting a false zero.
+            if row is not None and (status != "success" or not (
+                result.usage.input_tokens or result.usage.output_tokens or result.usage.cached_tokens
+            )):
+                cost = max(cost, Decimal(str(row.cost_usd)))
+                if status == "success":
+                    status = "usage_unknown"
+            if row is None:
+                row = AIUsageLog(
+                    organization_id=org_id, user_id=user_id, feature=feature,
+                    provider=req.provider, model=req.model, request_id=req.request_id,
+                )
+                db.add(row)
+            row.input_tokens = result.usage.input_tokens
+            row.output_tokens = result.usage.output_tokens
+            row.cached_tokens = result.usage.cached_tokens
+            row.latency_ms = result.latency_ms
+            row.cost_usd = cost
+            row.status = status
+            row.error_code = status if status != "success" else None
+            row.retry_count = result.retry_count
+            row.cache_hit = result.cache_hit
             db.commit()
         finally:
             db.close()
@@ -281,9 +317,9 @@ def record_usage(req: AIRequest, result: AIResult) -> None:
         # Keep the existing in-request telemetry working — the agent response
         # schemas and /observability routes still read from it.
         record_tokens(
-            result.usage.input_tokens,
+            result.usage.input_tokens + result.usage.cached_tokens,
             result.usage.output_tokens,
-            float(result.cost_usd),
+            float(cost),
             agent_name=req.metadata.get("agent_name"),
         )
     except Exception as e:
@@ -311,8 +347,6 @@ async def ai_execute(
     # → inbound safety filtering goes here
     # → model routing goes here (choose req.model before the budget check)
 
-    check_budget(req)
-
     # → cache lookup goes here: on hit, record_usage(cache_hit=True) and return
     #   without ever calling invoke()
 
@@ -322,6 +356,7 @@ async def ai_execute(
     last_error: Optional[Exception] = None
 
     for attempt in range(attempts):
+        reserve_budget(req)
         try:
             raw = await asyncio.wait_for(invoke(), timeout=req.timeout)
             usage = extract_usage(raw)
@@ -338,32 +373,20 @@ async def ai_execute(
             record_usage(req, result)
             return result
 
-        except asyncio.TimeoutError as e:
-            last_error = e
-            logger.error(f"[{req.feature}] {req.provider}/{req.model} timed out "
-                         f"(attempt {attempt + 1}/{attempts})")
+        except asyncio.CancelledError:
+            record_usage(req, AIResult(None, Usage(), Decimal("0"), 0, attempt, status="cancelled"))
+            raise
         except Exception as e:
             last_error = e
-            logger.error(f"[{req.feature}] {req.provider}/{req.model} failed "
-                         f"(attempt {attempt + 1}/{attempts}): {e}")
-            # A bad API key or exhausted quota will fail identically on every
-            # retry — retrying just burns time and, worse, money.
-            if is_fatal and is_fatal(e):
+            status = "timeout" if isinstance(e, asyncio.TimeoutError) else "error"
+            record_usage(req, AIResult(None, Usage(), Decimal("0"),
+                                       int((time.time() - started) * 1000), attempt, status=status))
+            logger.warning("[%s] provider call failed (%s)", req.feature, type(e).__name__)
+            # A timeout can still be billed remotely. Do not retry it.
+            if isinstance(e, asyncio.TimeoutError) or (is_fatal and is_fatal(e)):
                 break
+            if attempt < attempts - 1:
+                await asyncio.sleep(backoff)
+                backoff *= 2.0
 
-        if attempt < attempts - 1:
-            await asyncio.sleep(backoff)
-            backoff *= 2.0
-
-    status = "timeout" if isinstance(last_error, asyncio.TimeoutError) else "error"
-    failed = AIResult(
-        raw=str(last_error)[:500] if last_error else None,
-        usage=Usage(),
-        cost_usd=Decimal("0"),
-        latency_ms=int((time.time() - started) * 1000),
-        retry_count=attempts - 1,
-        status=status,
-    )
-    record_usage(req, failed)
-    # → fallback provider goes here (try a different provider before raising)
     raise last_error if last_error else RuntimeError("AI call failed with no error captured")
