@@ -110,7 +110,7 @@ def _run_sync_in_background(connection_id: uuid.UUID, job_type: str) -> None:
         # triggers it: a delta sync re-running proactive analysis on every
         # webhook-driven refresh would re-bill and re-analyse for no founder
         # benefit, since nothing new has necessarily happened.
-        if job_type == "initial" and job.status == "success":
+        if job is not None and job_type == "initial" and job.status == "success":
             org_id = connection.organization_id
             user_id = connection.connected_by_user_id
             try:
@@ -514,4 +514,4 @@ async def shopify_webhook(request: Request, db: Session = Depends(get_db)):
             "Shopify webhook %s (%s) failed: %s", webhook_id, topic, exc, exc_info=True
         )
         ShopifyWebhookService.close_event(db, event, "failed", str(exc))
-        return {"status": "failed"}
+        raise HTTPException(status_code=503, detail="Webhook processing failed; retry required.")
