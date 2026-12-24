@@ -1,6 +1,7 @@
 import uuid
 from app.core.orchestrator.base_engine import BaseEngine, EngineContext, EngineOutput
 from app.models.product import Product
+from app.fashion.inventory_math import financial_exposure
 
 class FinancialEngine(BaseEngine):
     @property
@@ -13,18 +14,9 @@ class FinancialEngine(BaseEngine):
             lead_time = context.lead_time_days
             stock = context.stock_on_hand
             
-            unit_cost = context.parameters.get("unit_cost_override", 20.0)
-            selling_price = 40.0
-
-            # unit_cost_override was already being read above but then
-            # unconditionally overwritten by this query on every call — the
-            # query's own unit_cost result was always identical to the
-            # override, making it pure waste. Skip it only when BOTH overrides
-            # are present, so a caller passing just one still gets the
-            # original (fully correct) query for both fields.
-            if "unit_cost_override" in context.parameters and "selling_price_override" in context.parameters:
-                selling_price = context.parameters["selling_price_override"] or 40.0
-            elif context.db and context.organization_id:
+            unit_cost = context.parameters.get("unit_cost_override")
+            selling_price = context.parameters.get("selling_price_override")
+            if ("unit_cost_override" not in context.parameters or "selling_price_override" not in context.parameters) and context.db and context.organization_id:
                 org_id = context.organization_id
                 if isinstance(org_id, str):
                     org_id = uuid.UUID(org_id)
@@ -33,29 +25,22 @@ class FinancialEngine(BaseEngine):
                     Product.sku == context.sku
                 ).first()
                 if product:
-                    unit_cost = product.unit_cost if product.unit_cost > 0 else 20.0
-                    selling_price = product.selling_price if product.selling_price > 0 else 40.0
+                    unit_cost = context.parameters.get("unit_cost_override", product.unit_cost)
+                    selling_price = context.parameters.get("selling_price_override", product.selling_price)
 
-            # Revenue at Risk = daily_revenue * lead_time
-            daily_revenue = avg_daily_sales * selling_price
-            revenue_at_risk = daily_revenue * lead_time
-            
-            # Margin at Risk = daily_margin * lead_time
-            margin_per_unit = max(0.0, selling_price - unit_cost)
-            daily_margin = avg_daily_sales * margin_per_unit
-            margin_at_risk = daily_margin * lead_time
-
-            # Inventory Capital Locked = stock * unit_cost
-            working_capital_locked = stock * unit_cost
+            exposure = financial_exposure(
+                context.parameters.get("adjusted_forecast", avg_daily_sales),
+                lead_time, stock, unit_cost, selling_price
+            )
+            unavailable = [key for key, value in exposure.items() if value is None]
 
             return EngineOutput(
                 engine_name=self.name,
                 success=True,
-                data={
-                    "revenue_at_risk": float(round(revenue_at_risk, 2)),
-                    "margin_at_risk": float(round(margin_at_risk, 2)),
-                    "working_capital_locked": float(round(working_capital_locked, 2))
-                }
+                # Preserve the legacy numeric contract; consumers must treat missing
+                # amounts as excluded from totals, not measured zero.
+                data={**{key: value if value is not None else 0.0 for key, value in exposure.items()},
+                      "unavailable_metrics": unavailable}
             )
         except Exception as e:
             return EngineOutput(
