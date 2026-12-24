@@ -34,4 +34,6 @@ from .shopify import (
 from .channel import ChannelLink, ChannelLinkCode, ChannelMessageEvent
 from .billing import StripeCustomer, StripeSubscription, StripeWebhookEvent
 
+from .purchase_order import PurchaseOrder
+
 # This ensures all models are imported and registered with SQLAlchemy's Base.metadata
