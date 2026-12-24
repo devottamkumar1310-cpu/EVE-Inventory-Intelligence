@@ -280,7 +280,7 @@ app.add_middleware(ReadinessGuardMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
-    allow_origin_regex=r"https://.*\.vercel\.app",
+    allow_origin_regex=None,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
     allow_headers=["*"],
@@ -336,9 +336,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     # wrong field would come straight back in the response. Only the field
     # location and the reason are returned; the full error, with values, stays
     # in the server log.
-    logger.warning(
-        "[VALIDATION ERROR] path=%s errors=%s", request.url.path, exc.errors()
-    )
+    logger.warning("[VALIDATION ERROR] path=%s count=%s", request.url.path, len(exc.errors()))
     safe_errors = [
         {
             "field": ".".join(str(part) for part in err.get("loc", ())),

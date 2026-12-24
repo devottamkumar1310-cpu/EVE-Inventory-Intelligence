@@ -51,13 +51,13 @@ def verify_supabase_token(request: Request = None, credentials: HTTPAuthorizatio
         
     # Mock token is ONLY permitted in non-production environments (local dev / CI).
     # In production this bypass is disabled unconditionally to prevent unauthenticated access.
-    if token == "mock-token" and settings.ENVIRONMENT not in ("production", "prod"):
+    if token == "mock-token" and not settings.is_production:
         return {"sub": "00000000-0000-0000-0000-000000000000", "email": "mock@test.com"}
 
     try:
         # Debug: Print unverified token to see what claims are present
         unverified_payload = jwt.decode(token, options={"verify_signature": False})
-        logger.debug(f"Unverified JWT Payload: {unverified_payload}")
+        logger.debug("JWT payload decoded for algorithm selection")
         
         # Get token header to check algorithm
         header = jwt.get_unverified_header(token)
@@ -204,6 +204,8 @@ def get_current_user(
         raise HTTPException(status_code=401, detail="Invalid token payload")
 
     if user_id_str in ["mock-token", "00000000-0000-0000-0000-000000000000"]:
+        if settings.is_production:
+            raise HTTPException(status_code=401, detail="Invalid token subject")
         try:
             profile = db.query(Profile).first()
             if profile:

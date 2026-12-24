@@ -151,6 +151,14 @@ EVE/
 
 ------------------------------------------------------------------------
 
+# Operational safeguards
+
+- Production deployments must use a real PostgreSQL database and never use mock AI answers.
+- Set `AI_DAILY_CAP_USD` and `AI_MONTHLY_CAP_USD` to affordable limits before enabling paid inference (bootstrap defaults: $1/day and $15/month).
+- Each Gemini call reserves estimated spend before invocation, and unconfirmed spend remains reserved. These are application guardrails, not a provider-level billing guarantee. Set a provider-side cap as well.
+- Configure `AI_MAX_OUTPUT_TOKENS`, `AI_MAX_RETRIES`, and `AI_KILL_SWITCH` when needed.
+- Integrations require credentials and provider-side configuration; implementation does not mean a production connection is verified.
+
 # Current Status
 
 -   Private Beta
@@ -169,10 +177,12 @@ EVE/
 -   AI Executive Workspace
 -   Business Intelligence
 -   Document Intelligence
+-   Shopify OAuth, inventory and order synchronization
+-   Telegram and WhatsApp channel adapters
+-   Stripe subscription checkout and billing webhooks
 
 ## Planned
 
--   Native commerce integrations
 -   Executive forecasting
 -   Supplier automation
 -   Public beta

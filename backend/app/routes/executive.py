@@ -33,6 +33,7 @@ import logging
 logger = logging.getLogger("eve.routes.executive")
 
 from app.core.rate_limiter import rate_limit
+from app.core.plans import BillingRequired, PlanLimitExceeded, ensure_workspace_entitled, http_plan_error
 
 router = APIRouter(
     prefix="/api/executive",
@@ -49,6 +50,10 @@ async def chat(
     _: None = Depends(rate_limit(requests=15, window_seconds=60))
 ):
     from app.config import settings
+    try:
+        ensure_workspace_entitled(db, workspace_id)
+    except (BillingRequired, PlanLimitExceeded) as exc:
+        raise http_plan_error(exc) from exc
     orchestrator = AgentOrchestrator()
     try:
         message = await orchestrator.orchestrate(
@@ -96,6 +101,17 @@ async def chat_stream(
     _: None = Depends(rate_limit(requests=15, window_seconds=60))
 ):
     from fastapi.responses import StreamingResponse
+    from app.core.telemetry import init_telemetry, clear_telemetry
+    from app.models.document import ProcessedDocument
+    try:
+        ensure_workspace_entitled(db, workspace_id)
+    except (BillingRequired, PlanLimitExceeded) as exc:
+        raise http_plan_error(exc) from exc
+    if body.document_id and not db.query(ProcessedDocument.id).filter(
+        ProcessedDocument.id == body.document_id,
+        ProcessedDocument.organization_id == workspace_id,
+    ).first():
+        raise HTTPException(status_code=404, detail="Document not found.")
     orchestrator = AgentOrchestrator()
     # Capture primitive values off the ORM instance now — event_generator() runs
     # after this request's db session has been torn down, so touching an expired
@@ -104,6 +120,7 @@ async def chat_stream(
     user_id = current_user.id
 
     async def event_generator():
+        token = init_telemetry(organization_id=workspace_id, user_id=user_id, feature="executive_chat_stream")
         try:
             async for chunk in orchestrator.orchestrate_stream(
                 db=db,
@@ -121,6 +138,8 @@ async def chat_stream(
             logger.error(f"Streaming error occurred: {e}", exc_info=True)
             import json
             yield json.dumps({"type": "error", "content": "EVE couldn't complete that answer. Please try again."}) + "\n"
+        finally:
+            clear_telemetry(token)
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 

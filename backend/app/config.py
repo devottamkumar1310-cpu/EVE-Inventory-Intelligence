@@ -33,17 +33,18 @@ class Settings(BaseSettings):
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
     # --- AI cost governance (see app/core/ai_runtime.py) ---
-    # Hard ceiling on total AI spend per UTC day, across all organizations.
-    # Set to 0 to disable. NOTE: the cap is checked pre-flight, so concurrent
-    # multi-agent fan-out can overshoot it by roughly the fan-out width — pick
-    # this value knowing the real ceiling is cap x concurrent agents.
-    AI_DAILY_CAP_USD: float = 25.0
+    # Conservative bootstrap defaults; override explicitly in the backend deployment.
+    # Reservations reduce concurrent overshoot, but are estimates, not a vendor billing cap.
+    AI_DAILY_CAP_USD: float = 1.0
+    AI_MONTHLY_CAP_USD: float = 15.0
+    AI_MIN_CALL_RESERVATION_USD: float = 0.02
+    AI_MAX_OUTPUT_TOKENS: int = 4096
     # Emergency stop. Flipping this in Cloud Run env takes ~1 minute and needs
     # no code deploy.
     AI_KILL_SWITCH: bool = False
     # Upper bound on retries regardless of what a caller requests. The previous
     # per-method default of 10 meant a persistent failure could bill 10 times.
-    AI_MAX_RETRIES: int = 3
+    AI_MAX_RETRIES: int = 1
     # Per-workspace daily AI ceiling. 0 = derive it from the workspace's plan
     # economics (app/core/ai_budget.py), which is the intended behaviour. Set a
     # positive value only to override every plan during an incident.
@@ -103,6 +104,14 @@ class Settings(BaseSettings):
     # Trial length offered at Checkout. Matches Profile.trial_end_date's existing
     # pre-Stripe trial so a founder's countdown does not jump when they subscribe.
     STRIPE_TRIAL_DAYS: int = 14
+
+    @property
+    def is_production(self) -> bool:
+        return any(value.strip().lower() in {"production", "prod"} for value in (self.ENV, self.ENVIRONMENT))
+
+    @property
+    def allow_mock_ai(self) -> bool:
+        return not self.is_production and self.GEMINI_MOCK_MODE
 
     def __init__(self, **values):
         super().__init__(**values)
@@ -175,7 +184,10 @@ class Settings(BaseSettings):
         if self.GEMINI_API_KEY:
             self.GEMINI_MOCK_MODE = False
 
-        if self.ENVIRONMENT == "production" or self.ENV == "production":
+        if self.is_production:
+            self.GEMINI_MOCK_MODE = False
+            if min(self.AI_DAILY_CAP_USD, self.AI_MONTHLY_CAP_USD, self.AI_MIN_CALL_RESERVATION_USD, self.AI_MAX_OUTPUT_TOKENS) <= 0:
+                raise ValueError("Production AI budget and output limits must be positive.")
             if not self.SUPABASE_JWT_SECRET:
                 raise ValueError("CRITICAL SECURITY ERROR: SUPABASE_JWT_SECRET must be configured in production environment.")
             if self.SECRET_KEY == "aethercorp-nexus-super-secret-key-replace-in-production":

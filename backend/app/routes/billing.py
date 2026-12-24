@@ -21,7 +21,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.core.plans import PLANS, entitlement_for_workspace, normalize_plan_key, serialize_plan
+from app.core.plans import PLANS, PLAN_ALIASES, entitlement_for_workspace, normalize_plan_key, serialize_plan
 from app.core.rate_limiter import rate_limit
 from app.core.security import get_current_user, get_required_workspace_id, require_workspace_role
 from app.database import get_db
@@ -109,10 +109,13 @@ def start_checkout(
             detail="Billing is not configured on this EVE deployment.",
         )
 
-    plan_key = normalize_plan_key(body.plan)
-    if body.plan.strip().lower() not in PLANS and plan_key not in PLANS:
+    if body.plan.strip().lower() not in PLAN_ALIASES:
         raise HTTPException(status_code=400, detail="Unknown plan.")
-    interval = "year" if body.interval in ("year", "annual", "annually") else "month"
+    plan_key = normalize_plan_key(body.plan)
+    interval_key = body.interval.strip().lower()
+    if interval_key not in ("month", "monthly", "year", "annual", "annually"):
+        raise HTTPException(status_code=400, detail="Unknown billing interval.")
+    interval = "year" if interval_key in ("year", "annual", "annually") else "month"
 
     try:
         url = create_checkout_session(
@@ -169,10 +172,8 @@ async def stripe_webhook(request: Request, db: Session = Depends(get_db)):
     """
     Receives Stripe webhooks.
 
-    Answers 200 once the signature is valid, including for events that could
-    not be applied (e.g. an unresolvable workspace) — a non-2xx makes Stripe
-    retry, and retrying a permanently unprocessable event only disables the
-    endpoint eventually. Signature failures still answer 400.
+    Acknowledge only after the event and subscription state commit together.
+    Transient errors return 503 so Stripe can retry; invalid signatures return 400.
     """
     raw_body = await request.body()
     signature = request.headers.get("Stripe-Signature")
@@ -194,10 +195,11 @@ async def stripe_webhook(request: Request, db: Session = Depends(get_db)):
 
     try:
         outcome = handle_event(db, event)
+        if outcome == "unresolved_workspace":
+            raise StripeError("Cannot resolve billing workspace")
         close_webhook_event(db, record, "processed")
         return {"status": "processed", "outcome": outcome}
     except Exception as exc:
         db.rollback()
         logger.error("Stripe webhook %s (%s) failed: %s", event_id, event_type, exc, exc_info=True)
-        close_webhook_event(db, record, "failed", str(exc))
-        return {"status": "failed"}
+        raise HTTPException(status_code=503, detail="Billing event could not be processed. Retry later.") from exc
